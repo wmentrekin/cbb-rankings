@@ -33,6 +33,7 @@ The override file is validated first (OVERRIDE_FAILURE), before any API call or 
     rate_week                             MODEL_FAILURE      ModelSolveError / NoTeamsError
     write ratings (or ratings_staging)    WRITE_FAILURE
     publish artifacts to R2               PUBLISH_FAILURE    ratings stay written, nothing is swallowed
+    publish the tournament projection     (TOURNAMENT_WARNING: never fails the run, see below)
     anything unexpected                   WEEKLY_FAILURE
 
 then the summary and `WEEKLY_OK season=S week=W`. The deploy hook is the workflow's job, after a
@@ -44,6 +45,28 @@ backfill-games job). Weeks must have ended. `--dry-run` (needs `--no-ingest`) ra
 with what is stored and prints what would be written and published, writing and publishing
 nothing. Reruns are idempotent: unchanged ratings rows write nothing; artifacts are re-uploaded
 (the week file differs only in `generated_at_utc`).
+
+Tournament projection (`artifacts/tournament.py`; only seasons with rules there, 2027 on): after
+the rankings of a week are published, the projection is built from the same stored rows and
+published under `<prefix>tournament/`. OWNER DECISION: a failure there (build or upload) does NOT
+fail the run. It prints one line `TOURNAMENT_WARNING season=S week=W: <reason>`, and the run goes
+on to WEEKLY_OK so the site is still rebuilt with the new rankings; republish the projection with
+the publish-only mode below. A season without rules prints nothing about it.
+
+Publish-only mode (`--publish-only`, with `--season` and `--week` / `--weeks A-B` / `--all-weeks`):
+no ingest, no rating, no D1 write; the artifacts of each week are rebuilt from the stored ratings
+and uploaded. `--artifact tournament` limits it to the projection (rankings files are not
+rewritten), which is how the projection is back-filled for weeks already published:
+
+    uv run python main.py --season 2027 --all-weeks --publish-only --artifact tournament --dry-run
+    uv run python main.py --season 2027 --all-weeks --publish-only --artifact tournament
+
+Each week prints `PUBLISH_OK season=S week=W artifacts=...` and the run ends with `PUBLISH_DONE`;
+`--dry-run` builds the payloads (so a bad ineligible name shows up), lists the keys and uploads
+nothing. A rankings failure is PUBLISH_FAILURE. With `--artifact tournament` a projection failure
+is `TOURNAMENT_FAILURE` and a non-zero exit (the run did nothing else); with the default
+`--artifact all` it stays a TOURNAMENT_WARNING. With `--staging` it needs `--publish-staging`
+(reads `ratings_staging`, writes under `cbb-staging/`).
 
 Staging: `--staging` writes `ratings_staging` and publishes nothing, unless `--publish-staging`,
 which publishes under `cbb-staging/` from `ratings_staging`. A staging run never touches the
@@ -61,7 +84,16 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
-from artifacts.r2 import DEFAULT_PREFIX, STAGING_PREFIX, PublishError, RankingsPublisher, r2_from_env
+from artifacts import tournament
+from artifacts.r2 import (
+    DEFAULT_PREFIX,
+    STAGING_PREFIX,
+    PublishError,
+    PublishResult,
+    RankingsPublisher,
+    TournamentPublisher,
+    r2_from_env,
+)
 from artifacts.rankings import build_payload, check_table
 from database import get_store
 from database.store import Store, WriteStats
@@ -104,6 +136,11 @@ PUBLISH_FAILURE_MARKER = "PUBLISH_FAILURE"
 INGEST_FAILURE_MARKER = "INGEST_FAILURE"
 CATCHUP_FAILURE_MARKER = "CATCHUP_FAILURE"
 WARNING_MARKER = "WEEKLY_WARNING"
+TOURNAMENT_WARNING_MARKER = "TOURNAMENT_WARNING"  # the projection failed; the run still succeeds
+TOURNAMENT_FAILURE_MARKER = "TOURNAMENT_FAILURE"  # only in `--publish-only --artifact tournament`
+PUBLISH_OK_MARKER = "PUBLISH_OK"      # publish-only mode: one line per week
+PUBLISH_DONE_MARKER = "PUBLISH_DONE"  # publish-only mode: the run finished
+ARTIFACTS = ("all", "tournament")
 
 RATING_DECIMALS = 6  # stored precision: solver noise below this must not rewrite D1 rows
 RATINGS_KEY = ("team_id", "season", "week")
@@ -144,6 +181,8 @@ class Options:
     dry_run: bool = False
     allow_missing_prior: bool = False
     max_catch_up: int = DEFAULT_MAX_CATCH_UP
+    publish_only: bool = False
+    artifact: str = "all"  # publish-only mode: "all" or "tournament"
 
     @property
     def range_mode(self) -> bool:
@@ -348,6 +387,45 @@ def _publish(store: Store, opts: Options, season: int, week: int, r2: Any, now: 
     return RankingsPublisher(client, bucket, opts.prefix).publish(payload, now), payload
 
 
+def tournament_keys_planned(opts: Options, season: int, week: int) -> list[str]:
+    """The keys a tournament publish of this week writes; empty when the season has no rules."""
+    if tournament.rules_for(season) is None:
+        return []
+    pub = TournamentPublisher(None, "(dry run)", opts.prefix)
+    return [pub.week_key(season, week), pub.index_key]
+
+
+def _publish_tournament(store: Store, opts: Options, season: int, week: int, r2: Any, now: datetime) -> PublishResult | None:
+    """Build and upload the week's projection; None when the season has no rules. Raises on any
+    failure: the caller decides whether that is a warning or a failure."""
+    payload = tournament.build_payload(store, season, week, table=opts.table, now=now)
+    if payload is None:
+        return None
+    client, bucket = r2
+    return TournamentPublisher(client, bucket, opts.prefix).publish(payload, now)
+
+
+def _tournament_warning(season: int, week: int, exc: Exception, out: Callable[[str], None]) -> None:
+    log.warning("tournament projection failed for season %s week %s", season, week, exc_info=exc)
+    reason = " ".join(f"{type(exc).__name__}: {exc}".split())  # one line whatever the message holds
+    out(f"{TOURNAMENT_WARNING_MARKER} season={season} week={week}: {reason}; the rankings ARE published and the run "
+        f"continues; republish the projection with --publish-only --artifact tournament")
+
+
+def _publish_tournament_or_warn(
+    store: Store, opts: Options, season: int, week: int, r2: Any, now: datetime, out: Callable[[str], None],
+) -> list[str] | None:
+    """The owner's rule for the weekly run: a projection that cannot be built or uploaded is a
+    warning line, never a failed run. Returns the uploaded keys, [] when the season has no rules,
+    None after a warning."""
+    try:
+        result = _publish_tournament(store, opts, season, week, r2, now)
+    except Exception as exc:  # deliberately broad: nothing here may stop WEEKLY_OK
+        _tournament_warning(season, week, exc, out)
+        return None
+    return [] if result is None else result.keys
+
+
 def _run_week(
     store: Store, opts: Options, season: int, week: int, r2: Any, now: Callable[[], datetime],
     out: Callable[[str], None],
@@ -378,9 +456,11 @@ def _run_week(
 
     published = None
     keys: list[str] = []
+    tournament_keys: list[str] | None = []
     if opts.dry_run:
         pub = RankingsPublisher(None, "(dry run)", opts.prefix)
         keys = [pub.week_key(season, week), "(latest.json files and index.json follow if this is the newest week)"]
+        keys += tournament_keys_planned(opts, season, week)
     elif opts.publishes:
         try:
             published, _ = _publish(store, opts, season, week, r2, now())
@@ -391,6 +471,7 @@ def _run_week(
                 f"(fully) published and the site was not rebuilt; rerun to republish",
             ) from exc
         keys = published.keys
+        tournament_keys = _publish_tournament_or_warn(store, opts, season, week, r2, now(), out)
 
     out(f"{DRY_RUN_MARKER if opts.dry_run else 'WEEKLY_SUMMARY'} season={season} week={week} "
         f"table={opts.table} mode={'staging' if opts.staging else 'production'}")
@@ -414,10 +495,69 @@ def _run_week(
         items += [("ratings_rows_written", stats.rows_written), ("artifact_keys", keys or "none (staging, not published)")]
         if published is not None:
             items.append(("artifact_bytes", published.bytes_by_key))
+            if tournament_keys is None:
+                items.append(("tournament_keys", f"NOT published (see the {TOURNAMENT_WARNING_MARKER} line)"))
+            elif tournament_keys:
+                items.append(("tournament_keys", tournament_keys))
     _lines(items, out)
     if not opts.dry_run:
         out(f"{OK_MARKER} season={season} week={week}")
     return stats.rows_written
+
+
+def _publish_only(
+    store: Store, opts: Options, season: int, r2: Any, today: date, now: Callable[[], datetime],
+    out: Callable[[str], None],
+) -> None:
+    """Rebuild and upload the artifacts of stored weeks: no ingest, no rating, no D1 write."""
+    row = get_season_row(store, season)
+    if row is None:
+        raise RunFailure(FAILURE_MARKER, f"season {season} has no seasons row: nothing is stored to publish from", 2)
+    weeks = _target_weeks(opts, row, today)
+    only_tournament = opts.artifact == "tournament"
+    out(f"PUBLISH_ONLY season={season} table={opts.table} artifact={opts.artifact} weeks={weeks[0]}-{weeks[-1]}"
+        f"{' DRY RUN' if opts.dry_run else ''}")
+    has_rules = tournament.rules_for(season) is not None
+    for week in weeks:
+        stamp = now()
+        done: list[str] = []
+        keys: list[str] = []
+        if not only_tournament:
+            try:
+                if opts.dry_run:
+                    build_payload(store, season, week, table=opts.table, now=stamp)  # the week must be publishable
+                    pub = RankingsPublisher(None, "(dry run)", opts.prefix)
+                    keys += [pub.week_key(season, week), "(latest.json files and index.json follow if this is the newest week)"]
+                else:
+                    keys += _publish(store, opts, season, week, r2, stamp)[0].keys
+            except (PublishError, ValueError) as exc:
+                raise RunFailure(PUBLISH_FAILURE_MARKER, f"season {season} week {week}: {exc}; rerun to republish") from exc
+            done.append("rankings")
+        if has_rules:
+            try:
+                if opts.dry_run:
+                    tournament.build_payload(store, season, week, table=opts.table, now=stamp)
+                    keys += tournament_keys_planned(opts, season, week)
+                else:
+                    keys += _publish_tournament(store, opts, season, week, r2, stamp).keys  # type: ignore[union-attr]
+                done.append("tournament")
+            except Exception as exc:
+                if only_tournament:
+                    reason = " ".join(f"{type(exc).__name__}: {exc}".split())
+                    raise RunFailure(
+                        TOURNAMENT_FAILURE_MARKER,
+                        f"season={season} week={week}: {reason}; the projection of this week is not (fully) published",
+                    ) from exc
+                _tournament_warning(season, week, exc, out)
+        note = "" if has_rules else f" (season {season} has no tournament rules: no projection)"
+        if opts.dry_run:
+            out(f"{DRY_RUN_MARKER} season={season} week={week} publish-only artifacts={','.join(done) or 'none'}{note}")
+            _lines([("would_publish", keys or "nothing")], out)
+        else:
+            _lines([("artifact_keys", keys or "nothing")], out)
+            out(f"{PUBLISH_OK_MARKER} season={season} week={week} artifacts={','.join(done) or 'none'}{note}")
+    out(f"{PUBLISH_DONE_MARKER} season={season} weeks={weeks[0]}-{weeks[-1]} artifact={opts.artifact} "
+        f"{'(dry run: nothing published)' if opts.dry_run else ''}".rstrip())
 
 
 def run(
@@ -453,6 +593,15 @@ def _run(opts: Options, store: Store, api: Any, r2: Any, today: date, now: Calla
         start, end = season_window(selection_sunday, season)
         if not start <= today <= end:
             raise RunNoop("outside_season", f"{today} is outside the season {season} window {start}..{end}")
+
+    if opts.publish_only:
+        if opts.publishes and r2 is None:
+            try:
+                r2 = r2_from_env()
+            except PublishError as exc:
+                raise RunFailure(PUBLISH_FAILURE_MARKER, str(exc)) from exc
+        _publish_only(store, opts, season, r2, today, now, out)
+        return
 
     row = get_season_row(store, season)
     if scheduled and row is not None and resolve_week(row, today) is None:
@@ -553,7 +702,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-ingest", action="store_true", help="skip the ingest; rate what is stored (0 API calls)")
     parser.add_argument("--staging", action="store_true", help="write ratings_staging; publish nothing unless --publish-staging")
     parser.add_argument("--publish-staging", action="store_true", help="with --staging: publish under the cbb-staging/ prefix")
-    parser.add_argument("--dry-run", action="store_true", help="with --no-ingest: rate and report; write and publish nothing")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --no-ingest or --publish-only: report; write and publish nothing")
+    parser.add_argument("--publish-only", action="store_true",
+                        help="with --season and --week / --weeks / --all-weeks: skip ingest and rating; rebuild the "
+                             "artifacts from the stored ratings and upload them")
+    parser.add_argument("--artifact", choices=ARTIFACTS, default="all",
+                        help="with --publish-only: 'tournament' republishes only the tournament projection (default: all)")
     parser.add_argument("--max-catch-up", type=int, default=DEFAULT_MAX_CATCH_UP, metavar="N",
                         help="default mode: most earlier weeks without ratings to rate and publish first (default %(default)s)")
     parser.add_argument("--allow-missing-prior", action="store_true",
@@ -577,12 +732,20 @@ def parse_options(argv: list[str] | None = None) -> Options:
         parser.error("--publish-staging needs --staging")
     if args.max_catch_up < 0:
         parser.error("--max-catch-up must be >= 0")
-    if args.dry_run and not args.no_ingest:
-        parser.error("--dry-run needs --no-ingest (an ingest writes games)")
+    if args.dry_run and not (args.no_ingest or args.publish_only):
+        parser.error("--dry-run needs --no-ingest (an ingest writes games) or --publish-only")
+    if args.publish_only:
+        if args.season is None or not (args.week is not None or args.weeks or args.all_weeks):
+            parser.error("--publish-only needs --season and one of --week / --weeks / --all-weeks")
+        if args.staging and not args.publish_staging:
+            parser.error("--publish-only with --staging needs --publish-staging (a staging run publishes nothing otherwise)")
+    elif args.artifact != "all":
+        parser.error("--artifact needs --publish-only")
     return Options(
         season=args.season, week=args.week, weeks=args.weeks, all_weeks=args.all_weeks, no_ingest=args.no_ingest,
         staging=args.staging, publish_staging=args.publish_staging, dry_run=args.dry_run,
         allow_missing_prior=args.allow_missing_prior, max_catch_up=args.max_catch_up,
+        publish_only=args.publish_only, artifact=args.artifact,
     )
 
 

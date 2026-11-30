@@ -1,4 +1,4 @@
-"""Publish rankings artifacts to Cloudflare R2 (S3 API, boto3).
+"""Publish weekly artifacts to Cloudflare R2 (S3 API, boto3).
 
 Keys, under a prefix (default `cbb/`; `cbb-staging/` for staging; the prefix always ends in `/`):
 
@@ -7,6 +7,16 @@ Keys, under a prefix (default `cbb/`; `cbb-staging/` for staging; the prefix alw
     {prefix}rankings/latest.json               the latest week of the latest season
     {prefix}rankings/index.json                {generated_at_utc, latest_season, latest_week,
                                                 seasons: [{season, weeks: [int asc]}]} (seasons desc)
+
+`ArtifactPublisher` holds the logic once per artifact KIND (the path segment after the prefix).
+`RankingsPublisher` is the `rankings` kind above. `TournamentPublisher` is the `tournament` kind
+(the NCAA tournament projection, `artifacts/tournament.py`): the same week key and the same index
+shape, rebuilt from its own listing, and NO `latest.json` files (the site reads the index):
+
+    {prefix}tournament/{season}/week-{WW}.json
+    {prefix}tournament/index.json
+
+Each kind lists only `{prefix}{kind}/`, so one kind's index never names another kind's weeks.
 
 The bucket also holds football's objects (`rankings/...`, `schedule/...`) with no prefix: this
 module never lists, reads or writes a key outside its own prefix, and a listing that returns
@@ -34,6 +44,7 @@ STAGING_PREFIX = "cbb-staging/"
 FOREIGN_PREFIXES = ("rankings/", "schedule/")  # football's keys, which have no prefix
 ENV_NAMES = ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME")
 _PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/$")
+_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 
 class PublishError(RuntimeError):
@@ -81,28 +92,37 @@ class PublishResult:
     bytes_by_key: dict[str, int] = field(default_factory=dict)
 
 
-class RankingsPublisher:
+class ArtifactPublisher:
+    """One artifact kind under the prefix: week files, optional `latest.json` files, and an index
+    rebuilt by listing. Subclasses set `kind` and `writes_latest`."""
+
+    kind: str = ""
+    writes_latest: bool = True
+
     def __init__(self, client: Any, bucket: str, prefix: str = DEFAULT_PREFIX):
         if not bucket:
             raise PublishError("R2 bucket name is empty")
+        if not _KIND_RE.fullmatch(self.kind):
+            raise PublishError(f"invalid artifact kind {self.kind!r}")
         self.client, self.bucket, self.prefix = client, bucket, normalize_prefix(prefix)
-        self._week_re = re.compile(rf"^{re.escape(self.prefix)}rankings/(\d+)/week-(\d{{2,}})\.json$")
+        self.root = f"{self.prefix}{self.kind}/"
+        self._week_re = re.compile(rf"^{re.escape(self.root)}(\d+)/week-(\d{{2,}})\.json$")
 
     # -- keys --------------------------------------------------------------------------------
 
     def week_key(self, season: int, week: int) -> str:
-        return f"{self.prefix}rankings/{season}/week-{week:02d}.json"
+        return f"{self.root}{season}/week-{week:02d}.json"
 
     def season_latest_key(self, season: int) -> str:
-        return f"{self.prefix}rankings/{season}/latest.json"
+        return f"{self.root}{season}/latest.json"
 
     @property
     def latest_key(self) -> str:
-        return f"{self.prefix}rankings/latest.json"
+        return f"{self.root}latest.json"
 
     @property
     def index_key(self) -> str:
-        return f"{self.prefix}rankings/index.json"
+        return f"{self.root}index.json"
 
     # -- R2 ----------------------------------------------------------------------------------
 
@@ -119,7 +139,7 @@ class RankingsPublisher:
 
     def list_weeks(self) -> dict[int, set[int]]:
         """{season: {weeks}} from the week files under this prefix, across every listing page."""
-        listing_prefix = f"{self.prefix}rankings/"
+        listing_prefix = self.root
         seasons: dict[int, set[int]] = {}
         token = None
         try:
@@ -153,8 +173,8 @@ class RankingsPublisher:
         }
 
     def publish(self, payload: dict[str, Any], now: datetime | None = None) -> PublishResult:
-        """Upload the week file, then whichever `latest` files it is the newest for, then the
-        rebuilt index (last, so the index never names a week that is not there). Raises
+        """Upload the week file, then (kinds with `writes_latest`) whichever `latest` files it is
+        the newest for, then the rebuilt index (last, so the index never names a week that is not there). Raises
         PublishError on any failure; objects already uploaded stay."""
         now = now or datetime.now(timezone.utc)
         season, week = int(payload["season"]), int(payload["week"])
@@ -166,7 +186,7 @@ class RankingsPublisher:
             raise PublishError(f"{self.week_key(season, week)} was uploaded but is missing from the bucket listing")
         result.latest_season = max(seasons)
         result.latest_week = max(seasons[result.latest_season])
-        if week == max(seasons[season]):
+        if self.writes_latest and week == max(seasons[season]):
             self._put(self.season_latest_key(season), payload, result)
             result.season_latest_updated = True
             if season == result.latest_season:
@@ -174,3 +194,15 @@ class RankingsPublisher:
                 result.latest_updated = True
         self._put(self.index_key, self.build_index(seasons, now), result)
         return result
+
+
+class RankingsPublisher(ArtifactPublisher):
+    kind = "rankings"
+    writes_latest = True
+
+
+class TournamentPublisher(ArtifactPublisher):
+    """The tournament projection: week files and the index only (no `latest.json`)."""
+
+    kind = "tournament"
+    writes_latest = False
