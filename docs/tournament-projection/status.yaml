@@ -1,7 +1,7 @@
 artifact: status
 feature: "tournament-projection"
 mode: "bounded-feature"
-stage: "execution"
+stage: "verification"
 owner_skill: work
 
 objective: "Publish a weekly 76-team NCAA tournament seed-list projection from the ratings and show it as a Tournament tab on the site's basketball rankings page."
@@ -34,8 +34,8 @@ branching:
   branch_name: "claude/sleepy-tesla-rnjsvt"
 
 summary:
-  current_focus: "Execution: T1 pipeline, T2 site, in parallel"
-  last_completed: "Discovery: format confirmed, ineligible teams researched, integration points mapped"
+  current_focus: "Verification: independent review of both PRs"
+  last_completed: "T1 (750 tests pass) and T2 (check and build pass) done; both PRs opened at the owner's request"
   current_blocker: ""
 
 artifacts:
@@ -44,9 +44,10 @@ artifacts:
   implementation_report: null
 
 pr:
-  number: null
-  url: null
-  status: "not_opened"
+  number: 4
+  url: "https://github.com/wmentrekin/cbb-rankings/pull/4"
+  status: "open"
+  companion: "https://github.com/wmentrekin/personal-site/pull/38"
 
 agents:
   - id: "orchestrator"
@@ -79,6 +80,6 @@ decisions:
   - "Owner: a failed projection only warns; rankings still publish and the run succeeds."
   - "Owner: ineligible teams are excluded; list researched 2026-11-30."
 
-next_action: "Collect T1 and T2, verify, open PRs."
+next_action: "Act on review findings; launch backfill needs owner approval."
 next_recommended_command: "$work"
 user_input_needed: false
