@@ -132,7 +132,7 @@ jobs:
           {
             echo '### Backfill ratings'
             echo '```'
-            grep -hE '^(WEEKLY_OK|WEEKLY_DRY_RUN|RANGE_DONE|PUBLISH_OK|PUBLISH_DONE|TOURNAMENT_WARNING|TOURNAMENT_FAILURE|WEEKLY_FAILURE|OVERRIDE_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
+            grep -hE '^(WEEKLY_OK|WEEKLY_DRY_RUN|RANGE_DONE|PUBLISH_OK|PUBLISH_DONE|STALE_GAMES_WARNING|TOURNAMENT_WARNING|TOURNAMENT_FAILURE|WEEKLY_FAILURE|OVERRIDE_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           if grep -q '^TOURNAMENT_WARNING ' output.log 2>/dev/null; then

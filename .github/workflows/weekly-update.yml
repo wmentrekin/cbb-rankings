@@ -30,6 +30,10 @@ name: Weekly Rankings
 # whole run, and a job-level group would let one job's queueing replace the other (only one run may
 # wait in a group). Each job calls the deploy hook after its own WEEKLY_OK, so the site is rebuilt
 # when either league published (twice on a Monday when both did; a rebuild is idempotent).
+# The women's ingest is a window of days (ESPN serves one day per request), except every fourth week,
+# when the scheduled run re-fetches the whole season (about 130 requests) to reconcile. To force that
+# on any day, run "Backfill Games" with league women, a blank week and apply (a full-season ingest),
+# or main.py --league women --full-ingest by hand.
 
 on:
   schedule:
@@ -201,12 +205,14 @@ jobs:
           {
             echo '### Weekly rankings (women)'
             echo '```'
-            grep -hE '^(WEEKLY_OK|WEEKLY_NOOP|WEEKLY_WARNING|TOURNAMENT_WARNING|WEEKLY_FAILURE|INGEST_FAILURE|OVERRIDE_FAILURE|CATCHUP_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
+            grep -hE '^(WEEKLY_OK|WEEKLY_NOOP|WEEKLY_WARNING|STALE_GAMES_WARNING|TOURNAMENT_WARNING|WEEKLY_FAILURE|INGEST_FAILURE|OVERRIDE_FAILURE|CATCHUP_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
             echo "published=${PUBLISHED:-unknown} deploy_hook=${HOOK_OUTCOME:-skipped}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           # TOURNAMENT_WARNING: the tournament projection was not published; the run and the
           # site rebuild are not affected (republish it with Backfill Ratings, publish_only).
-          if grep -qE '^(WEEKLY_WARNING|TOURNAMENT_WARNING)' output.log 2>/dev/null; then
-            grep -hE '^(WEEKLY_WARNING|TOURNAMENT_WARNING)' output.log | sed 's/^/::warning::/'
+          # STALE_GAMES_WARNING: rated games on or before the published week's end are still
+          # scheduled in the source after the ingest (they are not in the ratings); the run succeeded.
+          if grep -qE '^(WEEKLY_WARNING|STALE_GAMES_WARNING|TOURNAMENT_WARNING)' output.log 2>/dev/null; then
+            grep -hE '^(WEEKLY_WARNING|STALE_GAMES_WARNING|TOURNAMENT_WARNING)' output.log | sed 's/^/::warning::/'
           fi

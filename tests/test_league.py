@@ -5,8 +5,10 @@ import sqlite3
 
 import pytest
 
+from database import league as league_module
 from database.league import (
-    LEAGUES, LOGICAL_TABLES, TABLES, LeagueStore, _STRING_RE, _TABLE_RE, league_of, league_store, route_sql, table_name,
+    LEAGUES, LOGICAL_TABLES, TABLES, LeagueStore, UnroutedTableError, _unrouted, league_of, league_store, route_sql,
+    table_name,
 )
 from database.local import LocalStore, MIGRATIONS_DIR
 from database.store import build_upsert_sql
@@ -41,7 +43,7 @@ class SpyStore(LocalStore):
 
 def mens_tables_named(sql: str) -> list[str]:
     """Men's table names used as identifiers in a statement (string literals ignored)."""
-    return [m for part in _STRING_RE.split(sql)[::2] for m in _TABLE_RE.findall(part)]
+    return _unrouted(sql)
 
 
 def assert_only_womens_tables(statements):
@@ -113,6 +115,72 @@ def test_route_sql(sql, routed):
     assert route_sql(sql, "women") == routed
     assert route_sql(sql, "men") is sql  # the men's statement is the very same object
     assert route_sql(routed, "women") == routed  # routing twice changes nothing
+
+
+@pytest.mark.parametrize("sql, routed", [
+    # any letter case
+    ("SELECT * FROM GAMES WHERE season = ?", "SELECT * FROM wbb_games WHERE season = ?"),
+    ("select id from Teams t join RATINGS_STAGING r on r.team_id = t.id", "select id from wbb_teams t join wbb_ratings_staging r on r.team_id = t.id"),
+    ("UPDATE Seasons SET last_ingested_at = ?", "UPDATE wbb_seasons SET last_ingested_at = ?"),
+    # the main. schema qualifier, with and without spaces, in any case
+    ("SELECT * FROM main.games", "SELECT * FROM main.wbb_games"),
+    ("SELECT * FROM MAIN.Ratings r", "SELECT * FROM MAIN.wbb_ratings r"),
+    ("DELETE FROM main . teams WHERE season = ?", "DELETE FROM main . wbb_teams WHERE season = ?"),
+    ("SELECT main.games.id FROM main.games", "SELECT main.wbb_games.id FROM main.wbb_games"),
+    # an alias being defined is left as written; a table that is given an alias is still mapped
+    ("SELECT COUNT(*) AS games FROM games", "SELECT COUNT(*) AS games FROM wbb_games"),
+    ("SELECT COUNT(*) as  teams, MAX(week) AS Ratings FROM ratings", "SELECT COUNT(*) as  teams, MAX(week) AS Ratings FROM wbb_ratings"),
+    ("SELECT g.id FROM games AS g JOIN teams AS t ON t.id = g.home_team_id", "SELECT g.id FROM wbb_games AS g JOIN wbb_teams AS t ON t.id = g.home_team_id"),
+    # quoted identifiers
+    ('SELECT * FROM "games"', 'SELECT * FROM "wbb_games"'),
+    ("SELECT * FROM [teams]", "SELECT * FROM [wbb_teams]"),
+    # string literals are data
+    ("SELECT 'FROM games' AS note, 'main.teams' FROM seasons", "SELECT 'FROM games' AS note, 'main.teams' FROM wbb_seasons"),
+])
+def test_route_sql_spellings(sql, routed):
+    assert route_sql(sql, "women") == routed
+    assert route_sql(routed, "women") == routed and route_sql(sql, "men") is sql
+    assert _unrouted(routed) == []
+
+
+def test_the_guard_is_independent_of_the_substitution_and_fires(monkeypatch):
+    """With the substitution disabled, the looser scan still sees every men's table and refuses."""
+    import re
+    monkeypatch.setattr(league_module, "_TABLE_RE", re.compile(r"(?!x)x()()"))  # matches nothing
+    for sql, named in (("SELECT * FROM games", ["games"]), ("SELECT * FROM main.TEAMS", ["TEAMS"]),
+                       ("INSERT INTO ratings(team_id) VALUES (1)", ["ratings"]),
+                       ("SELECT * FROM seasons s JOIN ratings_staging r ON 1", ["seasons", "ratings_staging"])):
+        with pytest.raises(UnroutedTableError, match="still names the men's table") as error:
+            route_sql(sql, "women")
+        assert all(name in str(error.value) for name in named)
+    assert route_sql("SELECT x.games, 'games', COUNT(*) AS teams FROM wbb_games x", "women")  # nothing to refuse here
+    assert route_sql("SELECT * FROM games", "men") == "SELECT * FROM games"  # men's is never scanned
+
+
+def test_the_guard_sees_what_a_narrower_substitution_would_miss(monkeypatch):
+    """The first version's regex (case-sensitive, no `main.`) left these two unmapped, silently."""
+    import re
+    monkeypatch.setattr(league_module, "_TABLE_RE", re.compile(r"(?<![A-Za-z0-9_.$])()(seasons|teams|games|ratings_staging|ratings)(?![A-Za-z0-9_])"))
+    for sql in ("SELECT * FROM main.games", "SELECT * FROM GAMES"):
+        with pytest.raises(UnroutedTableError):
+            route_sql(sql, "women")
+
+
+def test_unrouted_ignores_only_column_references_aliases_and_literals():
+    assert _unrouted("SELECT x.games, t.ratings, '$.teams', 'teams', COUNT(*) AS seasons FROM wbb_games x") == []
+    assert _unrouted("SELECT * FROM wbb_games JOIN Teams") == ["Teams"]
+    assert _unrouted("SELECT * FROM main.ratings") == ["ratings"] and _unrouted("SELECT games.id FROM x") == ["games"]
+    assert _unrouted("SELECT games_played, total_games, wbb_teams.id FROM stats") == []
+
+
+def test_a_womens_store_refuses_a_statement_it_cannot_route(store, monkeypatch):
+    import re
+    women = league_store(store, "women")
+    monkeypatch.setattr(league_module, "_TABLE_RE", re.compile(r"(?!x)x()()"))
+    for call in (lambda: women.query("SELECT * FROM games"), lambda: women.query_rows("SELECT * FROM teams"),
+                 lambda: women.execute("DELETE FROM ratings"), lambda: women.execute_batch([("DELETE FROM ratings_staging", [])])):
+        with pytest.raises(UnroutedTableError):
+            call()
 
 
 def test_the_upsert_statement_is_routed_including_its_changed_values_guard():

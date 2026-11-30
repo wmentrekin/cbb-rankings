@@ -3,7 +3,7 @@ tests/test_main.py, on the wbb_ tables, the ESPN source and the wbb/ prefix; and
 neither league's run touches the other's tables or keys."""
 import json
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -161,41 +161,192 @@ def test_the_next_monday_fetches_only_the_week_and_a_short_look_back(store, smal
     fake.event(FINAL_HOME)["competitions"][0]["competitors"][0]["score"] = "120"  # SYNTHETIC: a late correction, 2 days before week 5
     code, lines = go(WOMEN, store, EspnSource(fake), s3, today=MONDAY_2026_12_07)
     assert code == 0, lines
-    # week 5 is Mon 2026-11-30 .. Sun 2026-12-06; the last ingest was after its Monday, so 3 days of look-back
+    # week 5 is Mon 2026-11-30 .. Sun 2026-12-06, plus 3 days of look-back
     assert fake.days_requested() == ["20261127", "20261128", "20261129", "20261130", "20261201", "20261202",
                                      "20261203", "20261204", "20261205", "20261206"]
     assert fake.calls == 11  # ten days and the conference list: no team list, no calendar
-    assert "  ingest_scope: week 5 and the 3 days before its Monday (since the last ingest)" in lines
+    assert "  ingest_scope: week 5 and the 3 days before its Monday" in lines
     assert [ln for ln in lines if ln.startswith("WEEKLY_OK")] == ["WEEKLY_OK season=2027 week=5 league=women"]
     assert store.query("SELECT home_score FROM wbb_games WHERE id = 401918852")[0]["home_score"] == 120
     assert sorted(s3.objects)[:2] == ["wbb/rankings/2027/latest.json", "wbb/rankings/2027/week-05.json"]
 
 
-def test_a_missed_monday_widens_the_window_back_to_the_last_ingest(store, small_rules):
+def days_between(first, last):
+    return [(first + timedelta(days=i)).strftime("%Y%m%d") for i in range((last - first).days + 1)]
+
+
+def played(fake, event_id="401913838", home="61", away="70"):
+    """SYNTHETIC: the fixture's one future game (Princeton at Rice, 2026-12-05) as ESPN lists it once played."""
+    event = fake.event(event_id)
+    competition = event["competitions"][0]
+    competition["status"]["type"].update(name="STATUS_FINAL", completed=True, state="post")
+    for c in competition["competitors"]:
+        c["score"] = home if c["homeAway"] == "home" else away
+    return fake
+
+
+def test_a_missed_monday_is_fetched_whole_because_its_week_has_no_ratings(store, small_rules):
+    with_prior(store)
+    assert go(WOMEN, store, EspnSource(FakeEspn()), FakeS3())[0] == 0  # Monday 2026-11-30: weeks 1-4
+    fake = played(FakeEspn())
+    code, lines = go(WOMEN, store, EspnSource(fake), FakeS3(), today=date(2026, 12, 14))  # 12-07 was missed
+    assert code == 0, lines
+    # weeks 5 and 6 are rated by this run, so both are fetched in full, with the 3-day look-back
+    assert fake.days_requested() == days_between(date(2026, 11, 27), date(2026, 12, 13))
+    assert [ln for ln in lines if ln.startswith("WEEKLY_OK")] == [f"WEEKLY_OK season=2027 week={w} league=women" for w in (5, 6)]
+    assert store.query("SELECT status, home_score FROM wbb_games WHERE id = 401913838") == [{"status": "final", "home_score": 61}]
+    assert "STALE_GAMES_WARNING" not in markers(lines)
+
+
+@pytest.mark.parametrize("narrow", ["staging", "staging-published", "backfill", "explicit-week"])
+def test_an_ingest_of_an_older_week_cannot_make_the_next_scheduled_run_skip_days(store, small_rules, narrow, capsys):
+    """The review's case: Monday 12-07 is missed, on Tuesday 12-08 someone ingests week 2 only
+    (which stamps the season as ingested 'now'), and the next Monday must still fetch every day
+    since the last complete fetch. Staging shares the games tables and the stamp with production."""
+    from scripts import backfill_games
+    with_prior(store)
+    assert go(WOMEN, store, EspnSource(FakeEspn()), FakeS3())[0] == 0  # Monday 2026-11-30
+    tuesday = date(2026, 12, 8)
+    if narrow == "backfill":
+        assert backfill_games.main(["--league", "women", "--season", "2027", "--week", "2", "--apply"], store=store,
+                                   client=EspnSource(FakeEspn())) == 0
+        capsys.readouterr()
+    else:
+        opts = {"staging": Options(league="women", season=2027, week=2, staging=True),
+                "staging-published": Options(league="women", season=2027, week=2, staging=True, publish_staging=True),
+                "explicit-week": Options(league="women", season=2027, week=2)}[narrow]
+        older = FakeEspn()
+        assert go(opts, store, EspnSource(older), FakeS3(), today=tuesday)[0] == 0
+        assert older.days_requested()[-1] == "20261115"  # nothing after week 2 was fetched
+    stamp = store.query("SELECT last_ingested_at FROM wbb_seasons WHERE season = 2027")[0]["last_ingested_at"]
+    assert stamp is not None  # the narrow ingest did stamp the season
+    fake = played(FakeEspn())
+    code, lines = go(WOMEN, store, EspnSource(fake), FakeS3(), today=date(2026, 12, 14))
+    assert code == 0, lines
+    assert set(days_between(date(2026, 11, 30), date(2026, 12, 13))) <= set(fake.days_requested())  # every unfetched day
+    assert fake.days_requested()[0] == "20261127"
+    assert store.query("SELECT status, home_score, away_score FROM wbb_games WHERE id = 401913838") == [
+        {"status": "final", "home_score": 61, "away_score": 70}]
+    assert [ln for ln in lines if ln.startswith("WEEKLY_OK")] == [f"WEEKLY_OK season=2027 week={w} league=women" for w in (5, 6)]
+    assert "STALE_GAMES_WARNING" not in markers(lines)
+
+
+def test_a_stored_game_that_is_still_open_pulls_the_window_back_to_its_date(store, small_rules):
+    """Weeks 5 and 6 already have ratings (so no catch-up reaches back), but a week-5 game was
+    still `scheduled` when it was last fetched: the week-7 run goes back for it."""
     with_prior(store)
     assert go(WOMEN, store, EspnSource(FakeEspn()), FakeS3())[0] == 0
-    store.execute("UPDATE wbb_seasons SET last_ingested_at = '2026-11-16T10:00:00Z' WHERE season = 2027")
-    store.execute("DELETE FROM wbb_ratings WHERE week >= 3")
-    fake = FakeEspn()
-    code, lines = go(WOMEN, store, EspnSource(fake), FakeS3(), today=MONDAY_2026_12_07)
+    for monday in (MONDAY_2026_12_07, date(2026, 12, 14)):
+        code, lines = go(WOMEN, store, EspnSource(FakeEspn()), FakeS3(), today=monday)  # the source still lists it as scheduled
+        assert code == 0 and "STALE_GAMES_WARNING" in markers(lines)
+    women = league_store(store, "women")
+    assert main.women_ingest_plan(women, WOMEN, 2027, date(2026, 12, 21)) == (7, 3 + 9)  # back to Sat 2026-12-05, then 3 more
+    fake = played(FakeEspn())
+    code, lines = go(WOMEN, store, EspnSource(fake), FakeS3(), today=date(2026, 12, 21))
     assert code == 0, lines
-    # week 5's Monday is 14 days after the last ingest: 14 + 3 days back, through the week's Sunday
-    assert fake.days_requested()[0] == "20261113" and fake.days_requested()[-1] == "20261206" and len(fake.days_requested()) == 24
-    assert [ln for ln in lines if ln.startswith("WEEKLY_OK")] == [f"WEEKLY_OK season=2027 week={w} league=women" for w in (3, 4, 5)]
+    assert fake.days_requested() == days_between(date(2026, 12, 2), date(2026, 12, 20))
+    assert store.query("SELECT status FROM wbb_games WHERE id = 401913838") == [{"status": "final"}]
+    assert "STALE_GAMES_WARNING" not in markers(lines)
+    assert main.women_ingest_plan(women, WOMEN, 2027, date(2026, 12, 21)) == (7, 3)  # nothing open any more
 
 
-def test_a_window_too_long_or_a_changed_selection_sunday_falls_back_to_the_full_season(store, small_rules, monkeypatch):
+def test_a_rated_game_still_scheduled_after_the_ingest_is_a_loud_warning_not_a_failure(store, small_rules):
+    with_prior(store)
+    code, lines = go(WOMEN, store, EspnSource(FakeEspn()), FakeS3())
+    assert code == 0 and "STALE_GAMES_WARNING" not in markers(lines)  # week 4: every game on or before its Sunday has a status
+    code, lines = go(WOMEN, store, EspnSource(FakeEspn()), FakeS3(), today=MONDAY_2026_12_07)
+    assert code == 0 and lines[-1] == "WEEKLY_OK season=2027 week=5 league=women"
+    warning = [ln for ln in lines if ln.startswith("STALE_GAMES_WARNING")]
+    assert len(warning) == 1 and warning[0].startswith(
+        "STALE_GAMES_WARNING season=2027 week=5: 1 rated game(s) dated on or before 2026-12-06 are still scheduled or in "
+        "progress after the ingest, so they are not in these ratings: dates ['2026-12-05']")
+    assert "--full-ingest" in warning[0] and warning[0].endswith(" league=women")
+    assert lines.index(warning[0]) < lines.index("WEEKLY_RUN season=2027 table=ratings league=women")
+    # a postponed or cancelled game is not stale, and neither is a game after the week's end
+    assert main.stale_games(league_store(store, "women"), 2027, date(2026, 11, 29)) == (0, [])
+    assert main.stale_games(league_store(store, "women"), 2027, date(2026, 12, 6)) == (1, ["2026-12-05"])
+
+
+def test_a_mens_run_never_prints_the_stale_games_warning(store):
+    from ingest.overrides import apply_overrides
+    a26, a27 = season_2026_api(), season_2027_api()
+    api = FakeApi({**a26.teams, **a27.teams}, {**a26.games, **a27.games})
+    assert ingest_season(store, 2026, api).ok
+    apply_overrides(store, 2026)
+    code, lines = go(Options(), store, api, FakeS3(), today=date(2026, 11, 23))
+    assert code == 0 and not any("STALE" in ln for ln in lines)
+
+
+def test_every_fourth_week_the_scheduled_run_fetches_the_whole_season(store, small_rules):
+    with_prior(store)
+    assert go(WOMEN, store, EspnSource(FakeEspn()), FakeS3())[0] == 0
+    women = league_store(store, "women")
+    assert main.FULL_INGEST_EVERY_WEEKS == 4
+    store.execute("UPDATE wbb_games SET status = 'postponed' WHERE id = 401913838")  # nothing open, every week rated:
+    for week in range(5, 13):                                                         # only the period decides
+        store.execute(f"INSERT INTO wbb_ratings SELECT team_id, season, {week}, rating, wins, losses FROM wbb_ratings WHERE week = 4")
+    plans = {week: main.women_ingest_plan(women, Options(league="women", max_catch_up=99), 2027,
+                                          date(2026, 11, 2) + timedelta(days=7 * week)) for week in range(5, 13)}
+    assert [w for w, plan in plans.items() if plan is None] == [8, 12]  # weeks 8 and 12; week 4 was the first (full) run
+    # an explicit week, a range or a staging rehearsal of week 8 stays a window: only the scheduled run reconciles
+    assert main.women_ingest_plan(women, Options(league="women", season=2027, week=4), 2027, date(2026, 12, 28)) == (4, 3)
+    assert {w: plan for w, plan in plans.items() if plan is not None} == {w: (w, 3) for w in (5, 6, 7, 9, 10, 11)}
+    # the run itself: week 8 ended on Sunday 2026-12-27
+    fake = played(FakeEspn())
+    code, lines = go(WOMEN, store, EspnSource(fake), FakeS3(), today=date(2026, 12, 28))
+    assert code == 0, lines
+    assert "  ingest_scope: full season" in lines and fake.calls == 26
+    assert fake.requests[0][0].endswith("/teams")  # the team list is refreshed, as in the men's weekly run
+    assert [ln for ln in lines if ln.startswith("WEEKLY_OK")] == ["WEEKLY_OK season=2027 week=8 league=women"]
+    assert store.query("SELECT status FROM wbb_games WHERE id = 401913838") == [{"status": "final"}]  # older than any look-back
+
+
+def test_the_periodic_full_ingest_runs_the_absent_game_gate(store, small_rules):
+    with_prior(store)
+    assert go(WOMEN, store, EspnSource(FakeEspn()), FakeS3())[0] == 0
+    store.execute("INSERT INTO wbb_ratings SELECT team_id, season, 5, rating, wins, losses FROM wbb_ratings WHERE week = 4")
+    fake = played(FakeEspn())
+    for payload in fake.days.values():
+        payload["events"] = [e for e in payload["events"] if e["id"] != "401911740"]  # ESPN deleted one game
+    code, lines = go(WOMEN, store, EspnSource(fake), FakeS3(), today=date(2026, 12, 28))
+    assert code == 0, lines
+    assert any("absent_from_source" in ln for ln in lines if ln.startswith("  ingest_anomalies"))
+    assert store.query("SELECT status, is_rated FROM wbb_games WHERE id = 401911740") == [{"status": "cancelled", "is_rated": 0}]
+
+
+def test_full_ingest_flag_fetches_the_whole_season_on_any_week(store, small_rules):
+    assert main.parse_options(["--league", "women", "--full-ingest"]) == Options(league="women", full_ingest=True)
+    assert main.parse_options([]).full_ingest is False
+    for bad in (["--full-ingest", "--no-ingest", "--season", "2027", "--week", "1"],
+                ["--full-ingest", "--publish-only", "--season", "2027", "--week", "1"]):
+        with pytest.raises(SystemExit):
+            main.parse_options(bad)
+    with_prior(store)
+    assert go(WOMEN, store, EspnSource(FakeEspn()), FakeS3())[0] == 0
+    fake = FakeEspn()
+    code, lines = go(Options(league="women", full_ingest=True), store, EspnSource(fake), FakeS3(), today=MONDAY_2026_12_07)
+    assert code == 0 and "  ingest_scope: full season" in lines and fake.calls == 26
+
+
+def test_the_window_falls_back_to_the_full_season(store, small_rules):
     with_prior(store)
     assert go(WOMEN, store, EspnSource(FakeEspn()), FakeS3())[0] == 0
     women = league_store(store, "women")
     assert main.women_ingest_plan(women, WOMEN, 2027, MONDAY_2026_12_07) == (5, 3)
     assert main.women_ingest_plan(women, Options(league="women", season=2027, week=2), 2027, MONDAY_2026_12_07) == (2, 3)
-    assert main.women_ingest_plan(women, WOMEN, 2026, MONDAY_2026_12_07) == (19, 3)  # an old season: its last week
-    store.execute("UPDATE wbb_seasons SET last_ingested_at = '2026-10-01T10:00:00Z' WHERE season = 2027")
-    assert main.women_ingest_plan(women, WOMEN, 2027, MONDAY_2026_12_07) is None  # 60 + 3 + 7 days: the season instead
-    store.execute("UPDATE wbb_seasons SET last_ingested_at = NULL WHERE season = 2027")
-    assert main.women_ingest_plan(women, WOMEN, 2027, MONDAY_2026_12_07) is None
+    assert main.women_ingest_plan(women, Options(league="women", season=2027, weeks=(2, 4)), 2027, MONDAY_2026_12_07) == (4, 3 + 14)
+    assert main.women_ingest_plan(women, Options(league="women", season=2027, all_weeks=True), 2027, MONDAY_2026_12_07) == (5, 3 + 28)
+    # The stamp plays no part: moving it does not move the window.
+    for stamp in ("2026-10-01T10:00:00Z", "2026-12-07T09:00:00Z", "2027-02-01T00:00:00Z"):
+        store.execute("UPDATE wbb_seasons SET last_ingested_at = ? WHERE season = 2027", [stamp])
+        assert main.women_ingest_plan(women, WOMEN, 2027, MONDAY_2026_12_07) == (5, 3)
+    assert main.women_ingest_plan(women, WOMEN, 2026, MONDAY_2026_12_07) is None  # weeks 1-19 unrated: over 45 days
     assert main.women_ingest_plan(women, WOMEN, 2031, MONDAY_2026_12_07) is None  # no row
+    store.execute("UPDATE wbb_games SET status = 'scheduled' WHERE id = 401927106")  # an open game five weeks back
+    assert main.women_ingest_plan(women, WOMEN, 2027, date(2026, 12, 21)) is None  # the window would exceed 45 days
+    store.execute("UPDATE wbb_games SET status = 'final' WHERE id = 401927106")
+    store.execute("UPDATE wbb_seasons SET last_ingested_at = NULL WHERE season = 2027")
+    assert main.women_ingest_plan(women, WOMEN, 2027, MONDAY_2026_12_07) is None  # never fully ingested
     store.execute("UPDATE wbb_seasons SET last_ingested_at = '2026-11-30T10:00:00Z', selection_sunday = '2027-03-07' WHERE season = 2027")
     assert main.women_ingest_plan(women, WOMEN, 2027, MONDAY_2026_12_07) is None  # every game must be re-rated
 

@@ -159,9 +159,18 @@ uv run pytest -q   # tests
 - ESPN (undocumented, no key): sequential requests at least 0.5 s apart, at most `ESPN_MAX_REQUESTS`
   (400) per run, one request per day. A response or event missing a field the adapter reads raises
   `EspnSchemaError` before any write; never soften that into a skipped row. The scheduled women's
-  run is a windowed `ingest_week` (last ingest minus 3 days through the published week's Sunday),
-  not `ingest_season`; the full season is fetched only when the season was never ingested, the
-  window exceeds 45 days or Selection Sunday changed (`main.women_ingest_plan`).
+  run is a windowed `ingest_week`, not `ingest_season` (`main.women_ingest_plan`). The window must
+  be derived from STORED DATA, never from `last_ingested_at` (a staging run or a one-week backfill
+  shares the games tables and advances the stamp): it starts 3 days before the earlier of the
+  Monday of the first week the run rates (catch-up included) and the earliest stored game still
+  `scheduled`/`in_progress`, and ends on the last rated week's Sunday. The full season is fetched
+  when the scheduled week is a multiple of 4 (reconciliation), with `--full-ingest`, when the
+  season was never ingested, the window exceeds 45 days or Selection Sunday changed.
+  `STALE_GAMES_WARNING` (women's; never fails the run, as men's has no such gate) names rated
+  games on or before the week's end that are still open after the ingest.
+- `database.league.route_sql` maps any letter case and the `main.` qualifier, leaves `AS <alias>`
+  alone, and then an independent scan (`_unrouted`) raises `UnroutedTableError` if a men's table
+  name is still used as a table. Do not weaken the scan to make a statement pass; fix the statement.
 - Women's marker lines are the men's with ` league=women` appended (`main._league_out`); the workflow
   greps (`^WEEKLY_OK `) match both. Override entries are men's unless they carry `"league": "women"`.
 - `model.config.WOMEN_DEFAULT` may differ from `BASKETBALL_DEFAULT` only in `target_gap_for_median`

@@ -334,3 +334,17 @@ def test_the_weekly_workflow_has_no_league_input_because_it_runs_both():
 def test_the_migrations_workflow_applies_every_file_including_the_womens_tables():
     text = (WORKFLOWS / "apply-migrations.yml").read_text()
     assert "npx wrangler@4 d1 migrations apply cbb-rankings --remote" in text and "0003" in text and "wbb_" in text
+
+
+def test_the_stale_games_warning_is_surfaced_by_the_womens_job_and_the_manual_workflows():
+    import main
+    assert main.STALE_GAMES_MARKER == "STALE_GAMES_WARNING"
+    text, doc = load_workflow("weekly-update.yml")
+    women, men = doc["jobs"]["weekly-women"]["steps"][-1]["run"], doc["jobs"]["weekly"]["steps"][-1]["run"]
+    assert "STALE_GAMES_WARNING" in women and "STALE_GAMES_WARNING" not in men  # the men's job text is unchanged
+    assert "grep -hE '^(WEEKLY_WARNING|STALE_GAMES_WARNING|TOURNAMENT_WARNING)' output.log | sed 's/^/::warning::/'" in women
+    assert "STALE" not in named(doc["jobs"]["weekly-women"], "Detect a publish")["run"]  # it never gates the hook
+    for name in ("backfill-ratings.yml", "test-week-run.yml"):
+        _, manual = load_workflow(name)
+        assert "STALE_GAMES_WARNING" in next(iter(manual["jobs"].values()))["steps"][-1]["run"]
+    assert "every fourth week" in text and "--full-ingest" in text

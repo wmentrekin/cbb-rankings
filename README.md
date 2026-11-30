@@ -393,15 +393,28 @@ row shapes of the men's source, so everything after the fetch is shared:
   quarters: 4 is regulation.
 - Dates: ESPN's are UTC; `game_date` and the week come from the US/Eastern date, as for men's.
 - Requests: sequential, at least 0.5 s apart, gzip, at most `ESPN_MAX_REQUESTS` (default 400) per
-  run. A full season is one request per calendar day plus three (about 130-150). The scheduled
-  Monday run does NOT re-fetch the season as the men's does: it fetches every date from the last
-  successful ingest minus 3 days (late score corrections) through the Sunday of the week being
-  published, about 11 requests, so a missed Monday is covered by the next one. It fetches the
-  whole season when the season was never ingested (a new season's first Monday), when that window
-  would exceed 45 days, or when Selection Sunday changed in the file. Consequence: the absent-game
-  guard (a stored game the source no longer lists is neutralized) and the team refresh run only in
-  a full-season ingest; run the "Backfill Games" workflow with `league` women for the season to do
-  both (for example after a schedule change that removed games).
+  run. A full season is one request per calendar day plus three (about 130-150). A normal Monday
+  does NOT re-fetch the season as the men's does; it fetches a window of days, about 11 requests
+  (`main.women_ingest_plan`). The window is derived from stored data, never from
+  `last_ingested_at`: it starts 3 days (late score corrections) before the earlier of (a) the
+  Monday of the first week the run rates, catch-up weeks included, and (b) the date of the earliest
+  stored game that is still `scheduled` or `in_progress`, and it ends on the Sunday of the last week
+  the run rates. So every week a run rates is fetched in full by that run, and a game played on a
+  day no run fetched (a missed Monday; a staging rehearsal or one-week backfill of an OLDER week,
+  which share the games tables and the stamp with production) is still stored as open and pulls
+  the window back to it. No narrower ingest can make a later run skip a day.
+- Reconciliation: the whole season is fetched instead when the scheduled run's week is a multiple
+  of 4 (`FULL_INGEST_EVERY_WEEKS`), with `--full-ingest`, when the season was never ingested (a new
+  season's first Monday), when the window would exceed 45 days, or when Selection Sunday changed
+  in the file. A full-season ingest is the men's weekly path: team and conference refresh, the
+  absent-game gate (a stored game ESPN no longer lists is neutralized; too many fail the run) and
+  every correction older than the look-back. The manual switch in the workflows is "Backfill
+  Games" with `league` women, a blank week and `apply`.
+- `STALE_GAMES_WARNING season=S week=W: N rated game(s) dated on or before <Sunday> are still
+  scheduled or in progress after the ingest ... dates [...]` (women's runs; exit unaffected, the run
+  goes on to `WEEKLY_OK`; a job annotation in the workflow): the source itself has not given those
+  games a result, so they are not in the ratings. Like the men's run, which has no staleness gate,
+  it never fails the run whatever the count.
 - Failure: any status other than 200 after the retries, a body that is not JSON, or a response or
   event that lacks a field the adapter depends on raises (`EspnError` / `EspnSchemaError`) before
   anything is written: the women's run ends `INGEST_FAILURE ... league=women` and publishes

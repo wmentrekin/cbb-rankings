@@ -77,7 +77,10 @@ runs the same steps for women's Division I basketball: the store is wrapped so e
 goes to the `wbb_*` tables (`database.league`), the source is ESPN (`ingest.espn`), the config is
 `model.config.WOMEN_DEFAULT`, the artifacts go under `wbb/` (`wbb-staging/`), the tournament rules
 and ineligible teams are the women's, and every marker line ends in ` league=women`. Its ingest
-is windowed rather than the whole season on a normal Monday (`women_ingest_plan`).
+is windowed rather than the whole season on a normal Monday (`women_ingest_plan`: the window comes
+from stored data, never from the ingest stamp), with the whole season every fourth week and on
+`--full-ingest`. `STALE_GAMES_WARNING season=S week=W: ...` (exit unaffected) names rated games on
+or before the week's end that are still scheduled after the ingest.
 """
 from __future__ import annotations
 
@@ -196,6 +199,7 @@ class Options:
     publish_only: bool = False
     artifact: str = "all"  # publish-only mode: "all" or "tournament"
     league: str = DEFAULT_LEAGUE  # "men" (default) or "women": tables, source, config and R2 prefix
+    full_ingest: bool = False  # women's: fetch the whole season instead of the window (men's always does)
 
     @property
     def range_mode(self) -> bool:
@@ -317,35 +321,91 @@ def _lines(items: list[tuple[str, Any]], out: Callable[[str], None]) -> None:
 WINDOW_INGEST_MAX_DAYS = 45  # a women's window longer than this is a full-season ingest instead
 
 
+FULL_INGEST_EVERY_WEEKS = 4  # the scheduled women's run re-fetches the whole season when week % 4 == 0
+OPEN_STATUSES_SQL = "status IN ('scheduled', 'in_progress')"
+STALE_GAMES_MARKER = "STALE_GAMES_WARNING"
+
+
 def women_ingest_plan(store: Store, opts: Options, season: int, today: date) -> tuple[int, int] | None:
-    """The women's incremental ingest of a run: (week, lookback_days) for `ingest_week`, or None
+    """The women's incremental ingest of a run: (week, lookback_days) for `ingest_week`, which
+    fetches every date from `lookback_days` before that week's Monday through its Sunday; or None
     when the whole season must be fetched.
 
-    ESPN serves one day per request, so the scheduled women's run does not re-fetch the season
-    (about 130 requests) every Monday as the men's does (4). It fetches the days of the target
-    week plus everything since the last successful ingest, plus `WEEKLY_LOOKBACK_DAYS` (3) more
-    for late score corrections: about 10 requests on a normal Monday, and a missed Monday is
-    covered by the next one because the window starts at the last ingest. The whole season is
-    fetched when it has no row or was never fully ingested (a new season's first Monday, or
-    before the backfill), when the window would exceed `WINDOW_INGEST_MAX_DAYS`, or when Selection
-    Sunday changed in the file (every game must be re-rated)."""
+    ESPN serves one day per request, so the women's run does not re-fetch the season (about 130
+    requests) every Monday as the men's does (4 calls). The window is derived from STORED DATA
+    only, never from `last_ingested_at` (any narrower fetch, such as a staging rehearsal or a
+    one-week backfill of an older week, advances that stamp without having fetched the days in
+    between). It starts `WEEKLY_LOOKBACK_DAYS` (3, for late score corrections) before the earlier of
+
+    * the Monday of the FIRST week this run will rate: the low end of `--weeks`, week 1 for
+      `--all-weeks`, the explicit `--week`, or in the scheduled mode the earliest week without
+      rows in the target ratings table (the catch-up weeks) or else the resolved week; and
+    * the date of the earliest stored game of the season, dated on or before the window's end,
+      that is still open (`scheduled` or `in_progress`),
+
+    and ends on the Sunday of the last week the run rates. Why this leaves no gap: (1) every
+    week the run rates lies wholly inside the window, so each is rated from a fetch made in this
+    run, whatever earlier runs did or skipped; (2) a full-season ingest stores the whole schedule,
+    so a game played on a day no run has fetched since is still stored as open, and its date pulls
+    the window back to it. Games first listed by ESPN after the last full-season ingest, on a day
+    of an already-rated week, are the one thing a window cannot see: the periodic full-season
+    ingest below picks them up.
+
+    The whole season is fetched instead (None) when: the season has no row or was never fully
+    ingested; `--full-ingest`; the scheduled run's week is a multiple of
+    `FULL_INGEST_EVERY_WEEKS` (the periodic reconciliation: absent-game gate, team and conference
+    refresh, corrections older than the look-back); the window would exceed
+    `WINDOW_INGEST_MAX_DAYS`; or Selection Sunday changed in the file (every game is re-rated).
+
+    Staging runs share `games`, `teams` and the season row with production (only the ratings
+    table differs), which is why nothing here reads the stamp: a staging run cannot make a
+    production run skip a day."""
     from ingest.espn import WEEKLY_LOOKBACK_DAYS
 
     row = get_season_row(store, season)
-    if row is None or row.last_ingested_at is None:
+    if row is None or row.last_ingested_at is None or opts.full_ingest:
         return None
     if row.selection_sunday != load_selection_sunday(season, league=opts.league):
         return None
     top = min(last_week(row), weeks_ended(row, today))
-    week = opts.week if opts.week is not None else (opts.weeks[1] if opts.weeks else top)
-    if week < 1:
+    if opts.week is not None:
+        first = last = opts.week
+    elif opts.weeks:
+        first, last = opts.weeks
+    elif opts.all_weeks:
+        first, last = 1, top
+    else:
+        last = top
+        if last < 1:
+            return None
+        if last % FULL_INGEST_EVERY_WEEKS == 0:
+            return None
+        first = min(missing_weeks(store, opts.table, season, last) + [last])
+    if not 1 <= first <= last:
         return None
-    monday, sunday = week_bounds(row, week)
-    last_ingest = today_et(datetime.fromisoformat(row.last_ingested_at))
-    lookback = WEEKLY_LOOKBACK_DAYS + max(0, (monday - last_ingest).days)
+    start = week_bounds(row, first)[0]
+    sunday = week_bounds(row, last)[1]
+    oldest_open = store.query(
+        f"SELECT MIN(game_date) AS d FROM games WHERE season = ? AND {OPEN_STATUSES_SQL} AND game_date <= ?",
+        [season, sunday.isoformat()],
+    )[0]["d"]
+    if oldest_open is not None:
+        start = min(start, date.fromisoformat(oldest_open))
+    lookback = WEEKLY_LOOKBACK_DAYS + (week_bounds(row, last)[0] - start).days
     if lookback + 7 > WINDOW_INGEST_MAX_DAYS:
         return None
-    return week, lookback
+    return last, lookback
+
+
+def stale_games(store: Store, season: int, through: date) -> tuple[int, list[str]]:
+    """(count, dates) of rated-eligible games dated on or before `through` that are still open
+    (`scheduled` / `in_progress`) in the store: the source has not given them a result."""
+    rows = store.query(
+        f"SELECT game_date, COUNT(*) AS n FROM games WHERE season = ? AND is_rated = 1 AND {OPEN_STATUSES_SQL} "
+        f"AND game_date <= ? GROUP BY game_date ORDER BY game_date",
+        [season, through.isoformat()],
+    )
+    return sum(int(r["n"]) for r in rows), [r["game_date"] for r in rows]
 
 
 def _ingest(
@@ -726,7 +786,7 @@ def _run(opts: Options, store: Store, api: Any, r2: Any, today: date, now: Calla
         summary, overrides = _ingest(store, season, api, out, window, None if opts.league == MEN else now)
         if opts.league != MEN:
             ingest_lines.append(("ingest_scope", "full season" if window is None else
-                                 f"week {window[0]} and the {window[1]} days before its Monday (since the last ingest)"))
+                                 f"week {window[0]} and the {window[1]} days before its Monday"))
         ingest_lines += [
             ("api_calls", f"{summary.api_calls} (quota remaining {summary.quota_remaining})"),
             ("d1_rows_written_ingest", summary.total_rows_written + overrides.rows_written),
@@ -768,6 +828,16 @@ def _run(opts: Options, store: Store, api: Any, r2: Any, today: date, now: Calla
             raise RunFailure(PRIOR_FAILURE_MARKER, message)
         ingest_lines.append(("prior_season", f"MISSING, tolerated by --allow-missing-prior (weeks {fading[0]}-{fading[-1]} rated without priors)"))
 
+    if opts.league != MEN:
+        # Not a failure, as for men's (which has no staleness gate either): the window above covers
+        # every stored open game, so one that is still open is one the source itself has not resolved.
+        through = week_bounds(row, weeks[-1])[1]
+        stale, dates = stale_games(store, season, through)
+        if stale:
+            out(f"{STALE_GAMES_MARKER} season={season} week={weeks[-1]}: {stale} rated game(s) dated on or before {through} "
+                f"are still scheduled or in progress after the ingest, so they are not in these ratings: dates "
+                f"{dates[:20]}{' ...' if len(dates) > 20 else ''}; if they were played, rerun with --full-ingest "
+                f"(or the Backfill Games workflow for the season)")
     out(f"WEEKLY_RUN season={season} table={opts.table}{' DRY RUN' if opts.dry_run else ''}")
     _lines(ingest_lines, out)
     total = 0
@@ -795,6 +865,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--league", choices=LEAGUES, default=DEFAULT_LEAGUE,
                         help="men (default: CollegeBasketballData, the cbb/ prefix) or women (ESPN, the wbb_ tables, "
                              "the wbb/ prefix)")
+    parser.add_argument("--full-ingest", action="store_true",
+                        help="women's: fetch the whole season (about 130 ESPN requests; absent-game gate, team refresh) "
+                             "instead of the week's window; the men's ingest is always the full season")
     parser.add_argument("--season", type=int, help="the year the season ends (2025-26 is 2026); default: today's season")
     parser.add_argument("--week", type=int, help="one explicit week; default: the week that ended yesterday")
     parser.add_argument("--weeks", type=parse_range, metavar="A-B", help="ratings-only mode: weeks A through B in order")
@@ -830,6 +903,8 @@ def parse_options(argv: list[str] | None = None) -> Options:
         parser.error("--week must be >= 1")
     if args.publish_staging and not args.staging:
         parser.error("--publish-staging needs --staging")
+    if args.full_ingest and (args.no_ingest or args.publish_only):
+        parser.error("--full-ingest cannot be combined with --no-ingest / --publish-only")
     if args.max_catch_up < 0:
         parser.error("--max-catch-up must be >= 0")
     if args.dry_run and not (args.no_ingest or args.publish_only):
@@ -846,6 +921,7 @@ def parse_options(argv: list[str] | None = None) -> Options:
         staging=args.staging, publish_staging=args.publish_staging, dry_run=args.dry_run,
         allow_missing_prior=args.allow_missing_prior, max_catch_up=args.max_catch_up,
         publish_only=args.publish_only, artifact=args.artifact, league=args.league,
+        full_ingest=args.full_ingest,
     )
 
 
