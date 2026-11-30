@@ -28,6 +28,12 @@ names) and they are neutralized.
 A run whose ingest gates fail (`IngestSummary.ok` false: empty fetch, too many dropped rows,
 ...) prints `INGEST_FAILURE: <reasons>`; with --apply nothing is written in that case.
 
+Women's basketball: `--league women` backfills the wbb_ tables from ESPN (`ingest.espn`): one
+request per calendar day, so a full season is about 130-150 paced requests (no key, no shared
+quota; the client's budget is `ESPN_MAX_REQUESTS`, default 400) and a week about 17. Everything
+else (dry run by default, the plan, the guards, `--apply` reusing the fetched responses) is the
+same.
+
 Exit codes: 0 success, 1 fetch/ingest failure, an INGEST_FAILURE or any OVERRIDE_FAILURE, 2
 usage error or apply refused by the guard.
 """
@@ -43,9 +49,10 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # `database`, `ingest` when run as a file
 
 from database import get_store  # noqa: E402
+from database.league import DEFAULT_LEAGUE, LEAGUES, MEN, league_of, league_store  # noqa: E402
 from database.store import Store  # noqa: E402
 from ingest.http import CbbdClient  # noqa: E402
-from ingest.overrides import OVERRIDE_FAILURE_MARKER, OverrideFileError, apply_overrides, load_overrides  # noqa: E402
+from ingest.overrides import OVERRIDE_FAILURE_MARKER, OverrideFileError, apply_overrides, entry_league, load_overrides  # noqa: E402
 from ingest.planning import CachingClient, PlanningStore, override_restore_writes  # noqa: E402
 from ingest.run import ALLOW_ABSENT_HELP, IngestSummary, failure_line, ingest_season, ingest_week  # noqa: E402
 
@@ -76,17 +83,28 @@ def run(
     allow_absent: int | None = None,
 ) -> int:
     label = _slice(season, week)
-    spent = "full season: 4 calls" if week is None else "one week: 1 call, 2 if the season has no teams yet"
-    print(f"{'APPLY' if apply else 'DRY RUN'} {label}: fetching from the CBBD API, which spends API calls "
-          f"from the shared monthly quota ({spent}).")
+    league = league_of(store)
+    if league == MEN:
+        spent = "full season: 4 calls" if week is None else "one week: 1 call, 2 if the season has no teams yet"
+        print(f"{'APPLY' if apply else 'DRY RUN'} {label}: fetching from the CBBD API, which spends API calls "
+              f"from the shared monthly quota ({spent}).")
+    else:
+        label += f" league={league}"
+        spent = "full season: one request per calendar day, about 130-150" if week is None else "one week: about 17 requests"
+        print(f"{'APPLY' if apply else 'DRY RUN'} {label}: fetching from ESPN's scoreboard feed ({spent}; paced, no key).")
 
     try:
-        entries = [e for e in load_overrides() if e["season"] == season]
+        entries = [e for e in load_overrides() if e["season"] == season and entry_league(e) == league]
     except OverrideFileError as exc:
         print(f"{OVERRIDE_FAILURE_MARKER}: {exc}")
         return 1
 
-    cached = CachingClient(client)
+    if league == MEN:
+        cached = CachingClient(client)
+    else:
+        # The women's source remembers its own responses (one per day), so the apply pass below
+        # is answered from memory exactly like the men's CachingClient.
+        cached = client
     planner = PlanningStore(store)
     try:
         plan = _ingest(planner, season, week, cached, allow_absent)
@@ -147,6 +165,8 @@ def run(
 
 def main(argv: list[str] | None = None, *, store: Store | None = None, client: Any = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--league", choices=LEAGUES, default=DEFAULT_LEAGUE,
+                        help="men (default; CollegeBasketballData) or women (ESPN, the wbb_ tables)")
     parser.add_argument("--season", type=int, required=True, help="the year the season ends (2025-26 is 2026)")
     parser.add_argument("--week", type=int, help="only this week's window; omit for the whole season")
     parser.add_argument("--apply", action="store_true", help="write (default is a dry run)")
@@ -164,9 +184,17 @@ def main(argv: list[str] | None = None, *, store: Store | None = None, client: A
         parser.error("--max-rows-written must be positive")
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.league == MEN:
+        return run(
+            args.season, args.week, apply=args.apply, max_rows_written=args.max_rows_written,
+            store=store or get_store(), client=client or CbbdClient(), allow_absent=args.allow_absent,
+        )
+    from ingest.run import default_client
+
     return run(
         args.season, args.week, apply=args.apply, max_rows_written=args.max_rows_written,
-        store=store or get_store(), client=client or CbbdClient(), allow_absent=args.allow_absent,
+        store=league_store(store or get_store(), args.league), client=client or default_client(args.league),
+        allow_absent=args.allow_absent,
     )
 
 

@@ -73,6 +73,14 @@ ratings" below): production takes the solver's (OSQP's) value, as football does.
 | `fallback_solver` | none | **CLARABEL** (used only if OSQP does not reach `optimal`) |
 | `flat_rating_rule` | `"solver"` | `"solver"` (`"min_feasible"` is opt-in and the fallback's rule) |
 
+Women's basketball (`WOMEN_DEFAULT`, `config_for("women")`) is `BASKETBALL_DEFAULT` with one
+difference, `target_gap_for_median` **6.0**: the same proportion applied to the women's own margins.
+The median winning margin of the 5,479 rated D-I vs D-I games of 2025-26 is 12 points (mean 15.7,
+largest 98; measured from ESPN on 2026-11-30). The prior still fades at week 10: women's conference
+play also starts in week 9 (359 of the 417 games of week 9 in 2025-26). The cap binds above
+median x (20/6)^2 = 133 points at the full-season median, so it is inactive.
+`tests/test_league_config.py` pins that this is the only difference.
+
 `tests/test_model_config.py` pins every football value and asserts `BASKETBALL_DEFAULT` differs
 from `FOOTBALL_COMPAT` exactly in `prior_fade_weeks`, `prior_fade_scale`, `target_gap_for_median`
 and `fallback_solver`. `target_gap_for_median` and `max_gap_from_margin` are set in one place

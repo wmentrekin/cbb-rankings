@@ -35,6 +35,10 @@ touches nothing. A failed entry is logged with OVERRIDE_FAILURE and returned in 
 the other entries still apply. A malformed FILE raises `OverrideFileError` (also logged with the
 marker). Writes go through `store.upsert` with its changed-values guard, so applying twice
 writes nothing the second time.
+
+League: an entry applies to the men's games unless it carries `"league": "women"` (optional key;
+game ids are the source's and the two leagues have different sources). `apply_overrides` applies
+only the entries of the league its store is routed to (`database.league`) and skips the rest.
 """
 from __future__ import annotations
 
@@ -44,6 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from database.league import LEAGUES, MEN, league_of
 from database.store import Store
 from ingest.derive import DEFAULT_ALPHA, AlphaConfig, derive_result
 
@@ -55,9 +60,9 @@ FILE_VERSION = 1
 
 _IDENTITY = {"kind", "game_id", "season", "home_team_id", "away_team_id", "reason"}
 _ALLOWED_KEYS = {
-    "score": (_IDENTITY | {"home_score", "away_score"}, {"periods"}),  # (required, optional)
-    "exclude": (_IDENTITY, set()),
-    "site": (_IDENTITY | {"neutral_site"}, {"swap_home_away"}),
+    "score": (_IDENTITY | {"home_score", "away_score"}, {"periods", "league"}),  # (required, optional)
+    "exclude": (_IDENTITY, {"league"}),
+    "site": (_IDENTITY | {"neutral_site"}, {"swap_home_away", "league"}),
 }
 _INT_KEYS = ("game_id", "season", "home_team_id", "away_team_id", "home_score", "away_score", "periods")
 _BOOL_KEYS = ("neutral_site", "swap_home_away")
@@ -89,6 +94,8 @@ def _entry_errors(entry: Any) -> list[str]:
     for key in _BOOL_KEYS:
         if key in entry and not isinstance(entry[key], bool):
             errors.append(f"{key} must be true or false, got {entry[key]!r}")
+    if "league" in entry and entry["league"] not in LEAGUES:
+        errors.append(f"league must be one of {list(LEAGUES)}, got {entry['league']!r}")
     reason = entry.get("reason")
     if "reason" in entry and not (isinstance(reason, str) and reason.strip()):
         errors.append("reason must be a non-empty string")
@@ -101,6 +108,12 @@ def _entry_errors(entry: Any) -> list[str]:
     if _is_int(entry.get("home_team_id")) and entry.get("home_team_id") == entry.get("away_team_id"):
         errors.append("home_team_id and away_team_id are the same")
     return errors
+
+
+def entry_league(entry: dict[str, Any]) -> str:
+    """The league an entry belongs to: men's unless it says otherwise."""
+    league = entry.get("league", MEN)
+    return league if isinstance(league, str) else MEN
 
 
 def load_overrides(path: Path | str | None = None) -> list[dict[str, Any]]:
@@ -121,10 +134,11 @@ def load_overrides(path: Path | str | None = None) -> list[dict[str, Any]]:
     for i, entry in enumerate(entries):
         errors += [f"overrides[{i}]: {e}" for e in _entry_errors(entry)]
     valid = [e for e in entries if isinstance(e, dict) and _is_int(e.get("game_id")) and e.get("kind") in _ALLOWED_KEYS]
-    for group, label in ((("score", "site"), "score/site"), (("exclude",), "exclude")):
-        ids = [e["game_id"] for e in valid if e["kind"] in group]
-        if dupes := sorted({g for g in ids if ids.count(g) > 1}):
-            errors.append(f"duplicate game_id(s) {dupes}: a game takes at most one {label} entry")
+    for league in LEAGUES:
+        for group, label in ((("score", "site"), "score/site"), (("exclude",), "exclude")):
+            ids = [e["game_id"] for e in valid if e["kind"] in group and entry_league(e) == league]
+            if dupes := sorted({g for g in ids if ids.count(g) > 1}):
+                errors.append(f"duplicate game_id(s) {dupes}: a game takes at most one {label} entry")
     if errors:
         raise OverrideFileError(f"{target}: " + "; ".join(errors))
     return entries
@@ -137,16 +151,20 @@ class OverrideSummary:
     failed: list[dict[str, Any]] = field(default_factory=list)  # {"game_id", "reason"}
     skipped_other_season: list[int] = field(default_factory=list)
     rows_written: int = 0
+    skipped_other_league: list[int] = field(default_factory=list)  # entries of the league this store is not routed to
 
     @property
     def ok(self) -> bool:
         return not self.failed
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "applied": self.applied, "unchanged": self.unchanged, "failed": self.failed,
             "skipped_other_season": self.skipped_other_season, "rows_written": self.rows_written,
         }
+        if self.skipped_other_league:  # only when there is something to say: the men's output keeps its shape
+            out["skipped_other_league"] = self.skipped_other_league
+        return out
 
 
 def _fail(summary: OverrideSummary, game_id: int, reason: str) -> None:
@@ -231,8 +249,12 @@ def apply_overrides(
         log.error("%s: %s", OVERRIDE_FAILURE_MARKER, exc)
         raise
     summary = OverrideSummary()
+    league = league_of(store)
     for entry in entries:
         game_id = entry["game_id"]
+        if entry_league(entry) != league:
+            summary.skipped_other_league.append(game_id)
+            continue
         if season is not None and entry["season"] != season:
             summary.skipped_other_season.append(game_id)
             continue

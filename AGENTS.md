@@ -7,6 +7,10 @@ convex quadratic program ported from `cfb-rankings`: ingest games from CollegeBa
 (CBBD) into Cloudflare D1, solve, publish JSON to R2. Storage, ingestion (`ingest/`), the model (`model/`), the weekly run (`main.py`) and publishing (`artifacts/`) exist.
 Source behaviour: `docs/source-probe.md`.
 
+The same pipeline rates women's Division I basketball as a second LEAGUE (`men` is the default
+everywhere, `women` is opt-in with `--league women`): ESPN's scoreboard feed as the source, the
+`wbb_*` tables in the same database, the `wbb/` R2 prefix. See "League rules" below.
+
 ## Layout
 
 - `database/migrations/` - D1 schema, plain SQLite SQL, applied in name order
@@ -14,6 +18,12 @@ Source behaviour: `docs/source-probe.md`.
 - `database/d1.py` - `D1Client`: REST client (retries, batch, `/raw` reads)
 - `database/local.py` - `LocalStore`: same interface on `sqlite3`, applies the migrations
 - `database/__init__.py` - `get_store()`, chosen by `CBB_STORE` (`d1` default, `local`)
+- `database/league.py` - the league dimension: `LEAGUES`, the table map, `LeagueStore` /
+  `league_store(store, league)` (routes every statement to the `wbb_*` tables for women's),
+  `league_of(store)`
+- `ingest/espn_http.py` - `EspnClient` (paced, budgeted, no key); `ingest/espn.py` - `EspnSource`,
+  the women's adapter (ESPN responses to the men's source's row shapes, strict shape checks);
+  `ingest/seasons_women.json` - women's Selection Sundays
 - `ingest/http.py` - `CbbdClient`: retrying GET with a call counter; `ingest/teams.py`,
   `ingest/games.py` - fetch and map; `ingest/derive.py` - pure per-game derivations and
   classification, `AlphaConfig`; `ingest/rules.py` - the played/rated/record definitions;
@@ -127,6 +137,48 @@ uv run pytest -q   # tests
 - `ingest.derive.eastern_date` rejects timestamps without an offset and bare dates (the row becomes
   a `malformed_row`); the source's `startDate` ends in `Z`.
 - Tests use `tests/fakes.py` (`FakeApi`, trimmed real-response fixtures); no network.
+
+## League rules (must be respected by every later task)
+
+- Men's behaviour is frozen: no flag means men's, and a men's run must execute the same SQL against
+  the same tables, write the same R2 keys and payload bytes and print the same lines. Add a league
+  parameter with a men's default; never change a men's default or message.
+- Never write a `wbb_` table name (or branch on the league) in a query. Write every statement
+  against the men's table names; a women's run reaches its tables only because its store is a
+  `LeagueStore` (`league_store(store, "women")`, done once in `main.run`, `scripts/backfill_games.py`
+  and the `ingest.run` CLI). A new table needs an entry in `database.league.LOGICAL_TABLES` and a
+  `wbb_` twin in a new migration. Do not name a column, alias or CTE `seasons`, `teams`, `games`,
+  `ratings` or `ratings_staging`: the router maps those words wherever they are an identifier.
+- Code that needs to know the league asks the store (`league_of(store)`) or the run's `Options.league`;
+  per-league values live in one place each: `ingest.weeks.seasons_file`, `model.config.config_for`,
+  `artifacts.r2.prefix_for` (only `cbb/`, `cbb-staging/`, `wbb/`, `wbb-staging/` are accepted),
+  `artifacts.tournament.rules_for` / `load_ineligible`, `ingest.run.default_client`.
+- The women's source returns the MEN'S source's row shapes (`ingest.espn.map_event`, `_team_row`),
+  so `derive.py`, `rules.py`, `weeks.py`, the gates and guards, the overrides and the model stay
+  league-free. Keep it that way: a women's-only rule belongs in the adapter.
+- ESPN (undocumented, no key): sequential requests at least 0.5 s apart, at most `ESPN_MAX_REQUESTS`
+  (400) per run, one request per day. A response or event missing a field the adapter reads raises
+  `EspnSchemaError` before any write; never soften that into a skipped row. The scheduled women's
+  run is a windowed `ingest_week`, not `ingest_season` (`main.women_ingest_plan`). The window must
+  be derived from STORED DATA, never from `last_ingested_at` (a staging run or a one-week backfill
+  shares the games tables and advances the stamp): it starts 3 days before the earlier of the
+  Monday of the first week the run rates (catch-up included) and the earliest stored game still
+  `scheduled`/`in_progress`, and ends on the last rated week's Sunday. The full season is fetched
+  when the scheduled week is a multiple of 4 (reconciliation), with `--full-ingest`, when the
+  season was never ingested, the window exceeds 45 days or Selection Sunday changed.
+  `STALE_GAMES_WARNING` (women's; never fails the run, as men's has no such gate) names rated
+  games on or before the week's end that are still open after the ingest.
+- `database.league.route_sql` maps any letter case and the `main.` qualifier, leaves `AS <alias>`
+  alone, and then an independent scan (`_unrouted`) raises `UnroutedTableError` if a men's table
+  name is still used as a table. Do not weaken the scan to make a statement pass; fix the statement.
+- Women's marker lines are the men's with ` league=women` appended (`main._league_out`); the workflow
+  greps (`^WEEKLY_OK `) match both. Override entries are men's unless they carry `"league": "women"`.
+- `model.config.WOMEN_DEFAULT` may differ from `BASKETBALL_DEFAULT` only in `target_gap_for_median`
+  (6.0, half the measured 2025-26 median margin of 12); `tests/test_league_config.py` pins it.
+- Workflows: `weekly-update.yml` runs men's first and women's after it (`needs` + `!cancelled()`),
+  never in parallel and with no job-level concurrency group. The women's job must not get the CBBD key.
+- Tests: `tests/espn_fakes.py` (`FakeEspn`, trimmed real ESPN responses). Never call ESPN or CBBD
+  from a test.
 
 ## Model rules (must be respected by every later task)
 
@@ -271,7 +323,8 @@ rerun of an unchanged season estimates 1 row (the season's `last_ingested_at`).
 ## Secrets (names only)
 
 `CBBD_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_D1_DATABASE_ID`, `CLOUDFLARE_API_TOKEN`
-(non-secret settings: `CBB_STORE`, `CBB_LOCAL_DB`, `CBBD_QUOTA_FLOOR`, `INGEST_MAX_DROPPED`, `INGEST_MAX_ABSENT`);
+(non-secret settings: `CBB_STORE`, `CBB_LOCAL_DB`, `CBBD_QUOTA_FLOOR`, `INGEST_MAX_DROPPED`, `INGEST_MAX_ABSENT`,
+`ESPN_MAX_REQUESTS`; the women's source needs no secret);
 `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` (the weekly run and the
 ratings backfill), `PERSONAL_SITE_DEPLOY_HOOK_URL` (only the weekly workflow's hook step reads it).
 Never log or commit values. In cloud agent sessions the token

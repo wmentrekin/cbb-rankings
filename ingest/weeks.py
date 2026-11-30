@@ -28,7 +28,10 @@ from ingest.derive import EASTERN
 
 log = logging.getLogger(__name__)
 
-SEASONS_FILE = Path(__file__).resolve().parent / "seasons.json"
+SEASONS_FILE = Path(__file__).resolve().parent / "seasons.json"  # men's
+# Women's Selection Sundays live in their own file with the same shape, so the men's file (and
+# everything that reads it) is unchanged. `seasons_file(league)` picks one.
+WOMEN_SEASONS_FILE = Path(__file__).resolve().parent / "seasons_women.json"
 OPENING_MIN_GAMES = 20
 
 
@@ -78,8 +81,18 @@ def compute_anchor_monday(game_dates: Iterable[date], min_games: int = OPENING_M
     return monday_of(busy[0])
 
 
-def load_selection_sunday(season: int, path: Path = SEASONS_FILE) -> date:
+def seasons_file(league: str = "men") -> Path:
+    """The hand-entered Selection Sunday file of a league (looked up at call time)."""
+    if league == "men":
+        return SEASONS_FILE
+    if league == "women":
+        return WOMEN_SEASONS_FILE
+    raise ValueError(f"unknown league {league!r}")
+
+
+def load_selection_sunday(season: int, path: Path | None = None, *, league: str = "men") -> date:
     """Selection Sunday from the hand-entered file; warns while it is provisional."""
+    path = seasons_file(league) if path is None else path
     entries = json.loads(path.read_text())
     entry = entries.get(str(season))
     if entry is None:
@@ -106,7 +119,8 @@ def load_selection_sunday(season: int, path: Path = SEASONS_FILE) -> date:
     return selection_sunday
 
 
-def is_provisional(season: int, path: Path = SEASONS_FILE) -> bool:
+def is_provisional(season: int, path: Path | None = None, *, league: str = "men") -> bool:
+    path = seasons_file(league) if path is None else path
     return bool(json.loads(path.read_text()).get(str(season), {}).get("provisional"))
 
 

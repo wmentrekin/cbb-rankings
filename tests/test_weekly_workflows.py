@@ -58,7 +58,7 @@ def test_the_last_step_always_writes_the_markers_to_the_job_summary(name):
 
 def test_weekly_triggers_inputs_and_secrets():
     text, doc = load("weekly-update.yml")
-    assert doc["on"]["schedule"] == [{"cron": "0 10 * * 1"}]  # Monday 10:00 UTC
+    assert doc["on"]["schedule"] == [{"cron": "17 10 * * 1"}]  # Monday 10:17 UTC
     assert set(doc["on"]["workflow_dispatch"]["inputs"]) == {"season", "week"}
     assert all(not i["required"] for i in doc["on"]["workflow_dispatch"]["inputs"].values())
     env = step(doc, "Run weekly update")["env"]
@@ -76,7 +76,7 @@ def test_deploy_hook_runs_only_after_a_publish_and_never_echoes_the_url():
     assert "grep -q '^WEEKLY_OK ' output.log" in detect["run"] and "GITHUB_OUTPUT" in detect["run"]
     assert hook["if"] == "steps.published.outputs.published == 'true'"
     assert hook["env"] == {"DEPLOY_HOOK_URL": "${{ secrets.PERSONAL_SITE_DEPLOY_HOOK_URL }}"}
-    assert text.count("PERSONAL_SITE_DEPLOY_HOOK_URL") == 2  # the secret reference and the not-set error message
+    assert text.count("PERSONAL_SITE_DEPLOY_HOOK_URL") == 4  # per league job: the secret reference and the not-set error message
     assert "echo \"$DEPLOY_HOOK_URL\"" not in hook["run"] and "echo $DEPLOY_HOOK_URL" not in hook["run"]
     assert "--fail" in hook["run"] and "--output /dev/null" in hook["run"]
     assert "ARE published" in hook["run"]  # a hook failure fails the job but says the artifacts stay published
@@ -88,7 +88,7 @@ def test_test_week_run_is_staging_only_unless_asked():
     _, doc = load("test-week-run.yml")
     assert "schedule" not in doc["on"]
     inputs = doc["on"]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"season", "week", "publish_staging", "allow_missing_prior"}
+    assert set(inputs) == {"season", "week", "publish_staging", "allow_missing_prior", "league"}
     assert inputs["season"]["required"] and inputs["week"]["required"]
     assert inputs["publish_staging"]["default"] is False and inputs["allow_missing_prior"]["default"] is False
     run = step(doc, "Run staging week")["run"]
@@ -102,7 +102,7 @@ def test_backfill_ratings_is_a_dry_run_in_staging_by_default():
     text, doc = load("backfill-ratings.yml")
     assert "schedule" not in doc["on"]
     inputs = doc["on"]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"season", "weeks", "destination", "apply", "allow_missing_prior", "publish_only"}
+    assert set(inputs) == {"season", "weeks", "destination", "apply", "allow_missing_prior", "publish_only", "league"}
     assert inputs["apply"]["default"] is False and inputs["destination"]["default"] == "staging"
     assert inputs["publish_only"]["default"] == "no" and inputs["publish_only"]["options"] == ["no", "all", "tournament"]
     assert inputs["destination"]["options"] == ["staging", "staging-published", "production"]

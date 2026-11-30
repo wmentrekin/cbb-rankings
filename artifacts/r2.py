@@ -1,6 +1,7 @@
 """Publish weekly artifacts to Cloudflare R2 (S3 API, boto3).
 
-Keys, under a prefix (default `cbb/`; `cbb-staging/` for staging; the prefix always ends in `/`):
+Keys, under a prefix (default `cbb/`; `cbb-staging/` for staging; `wbb/` and `wbb-staging/` for
+women's basketball; the prefix always ends in `/` and no other prefix is accepted):
 
     {prefix}rankings/{season}/week-{WW}.json   one week (two-digit week)
     {prefix}rankings/{season}/latest.json      the season's latest week
@@ -41,6 +42,12 @@ from typing import Any, Mapping
 
 DEFAULT_PREFIX = "cbb/"
 STAGING_PREFIX = "cbb-staging/"
+# Women's basketball: the same key layout and JSON shapes under its own pair of prefixes.
+WOMEN_PREFIX = "wbb/"
+WOMEN_STAGING_PREFIX = "wbb-staging/"
+# {league: (production prefix, staging prefix)}; these four are the ONLY prefixes ever written.
+LEAGUE_PREFIXES = {"men": (DEFAULT_PREFIX, STAGING_PREFIX), "women": (WOMEN_PREFIX, WOMEN_STAGING_PREFIX)}
+ALLOWED_PREFIXES = frozenset(p for pair in LEAGUE_PREFIXES.values() for p in pair)
 FOREIGN_PREFIXES = ("rankings/", "schedule/")  # football's keys, which have no prefix
 ENV_NAMES = ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME")
 _PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/$")
@@ -58,7 +65,16 @@ def normalize_prefix(prefix: str) -> str:
     prefix = prefix if prefix.endswith("/") else prefix + "/"
     if not _PREFIX_RE.fullmatch(prefix) or ".." in prefix or prefix in FOREIGN_PREFIXES:
         raise PublishError(f"invalid R2 prefix {prefix!r}: need one non-empty path segment, not football's")
+    if prefix not in ALLOWED_PREFIXES:
+        raise PublishError(f"R2 prefix {prefix!r} is not one of this pipeline's: {sorted(ALLOWED_PREFIXES)}")
     return prefix
+
+
+def prefix_for(league: str, staging: bool = False) -> str:
+    """The R2 prefix of a league (`cbb/` / `wbb/`), or its staging prefix."""
+    if league not in LEAGUE_PREFIXES:
+        raise PublishError(f"no R2 prefix for league {league!r}")
+    return LEAGUE_PREFIXES[league][1 if staging else 0]
 
 
 def r2_from_env(env: Mapping[str, str] | None = None) -> tuple[Any, str]:
