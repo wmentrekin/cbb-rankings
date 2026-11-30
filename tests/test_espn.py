@@ -98,8 +98,8 @@ def test_current_season_teams_come_from_the_list_with_conference_from_the_games(
     assert rows[2579] == {
         "id": 2579, "sourceId": "2579", "school": "South Carolina", "abbreviation": "SC",
         "conferenceId": 23, "conference": "SEC", "primaryColor": "73000a", "secondaryColor": "000000",
-        "logo": "https://a.espncdn.com/i/teamlogos/ncaa/500/2579.png",
-        "logoDark": "https://a.espncdn.com/i/teamlogos/ncaa/500-dark/2579.png",
+        "espnLogo": "https://a.espncdn.com/i/teamlogos/ncaa/500/2579.png",
+        "espnLogoDark": "https://a.espncdn.com/i/teamlogos/ncaa/500-dark/2579.png",
     }
     assert rows[62]["school"] == "Hawai'i" and rows[62]["conference"] == "Mountain West"  # Big West the season before
     assert rows[2441]["school"] == "New Haven" and rows[2441]["conference"] == "NEC"
@@ -115,7 +115,7 @@ def test_a_past_seasons_division_one_set_is_the_teams_with_a_conference_in_its_g
     assert rows[2598]["school"] == "Saint Francis" and rows[2598]["conference"] == "NEC"  # left Division I after 2025-26
     assert 2598 not in listed_teams(load("espn_teams.json"))[1]
     assert rows[62]["conference"] == "Big West"  # Hawai'i moved to the Mountain West for 2026-27
-    assert all(r["logo"] and r["logoDark"] and r["conference"] for r in rows.values())
+    assert all(r["espnLogo"] and r["espnLogoDark"] and r["conference"] for r in rows.values())
     non_d1 = {int(c["team"]["id"]) for e in events_where(lambda e: e["season"]["year"] == 2026)
               for c in e["competitions"][0]["competitors"] if "conferenceId" not in c["team"]}
     assert non_d1 and not non_d1 & set(rows)

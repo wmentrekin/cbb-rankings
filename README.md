@@ -8,6 +8,10 @@ and publishes JSON rankings to R2 for the site.
 Status: storage, ingestion, result overrides, backfill, the model, the weekly run and publishing to
 R2. Not live until the launch checklist below is done.
 
+The same pipeline also rates women's Division I basketball, selected with `--league women` (the
+default everywhere is `men`): see "Women's basketball" below. Everything in the other sections
+describes the men's league and applies to the women's unless that section says otherwise.
+
 ## Storage
 
 Cloudflare D1 (SQLite). The schema lives in `database/migrations/` and is applied with
@@ -15,7 +19,8 @@ Cloudflare D1 (SQLite). The schema lives in `database/migrations/` and is applie
 through the REST API with `database.d1.D1Client`; `database.local.LocalStore` is the same
 interface on `sqlite3` for tests and local runs. `get_store()` picks one from `CBB_STORE`.
 
-Tables: `seasons`, `teams` (D-I teams per season), `games`, `ratings`, `ratings_staging`.
+Tables: `seasons`, `teams` (D-I teams per season), `games`, `ratings`, `ratings_staging`, and the
+women's twins `wbb_seasons`, `wbb_teams`, `wbb_games`, `wbb_ratings`, `wbb_ratings_staging`.
 
 Budgets and rules for contributors: see "Storage rules" in `AGENTS.md` (100,000 rows written per
 day on the free plan, an extra write per index, 30 s per request, writes through the JSON-text
@@ -348,6 +353,95 @@ listing, plus 2 puts and a listing for the tournament projection. A full-season 
 7. On the site repository, flip the basketball sport from optional to required, then rebuild (the
    weekly job's deploy hook does it every Monday; "Backfill Ratings" does not call the hook).
 
+## Women's basketball
+
+`--league women` on `main.py`, `scripts/backfill_games.py` and `python -m ingest.run` (and the
+`league` input of the manual workflows) runs the same code for women's Division I: the same model,
+gates, guards, overrides, artifacts and markers. No flag means men's, and a men's run executes the
+same SQL against the same tables, writes the same R2 keys and prints the same lines as before.
+
+| | men (default) | women |
+| --- | --- | --- |
+| Source | CollegeBasketballData (`CbbdClient`, key, 4 calls a season) | ESPN's public scoreboard feed (`ingest/espn.py`, `EspnClient`; no key, one request per day) |
+| Tables (same D1 database) | `seasons`, `teams`, `games`, `ratings`, `ratings_staging` | `wbb_seasons`, `wbb_teams`, `wbb_games`, `wbb_ratings`, `wbb_ratings_staging` (migration `0003`, same schema) |
+| R2 prefix | `cbb/` (staging `cbb-staging/`) | `wbb/` (staging `wbb-staging/`), same key layout and JSON shapes, `tournament/` included |
+| Selection Sundays | `ingest/seasons.json` | `ingest/seasons_women.json` (2026: 2026-03-15, 2027: 2027-03-14) |
+| Model config | `BASKETBALL_DEFAULT` | `WOMEN_DEFAULT`: the same except `target_gap_for_median` 6.0 (half the 2025-26 median margin of 12) |
+| Tournament | `RULES`, `artifacts/tournament_ineligible.json` | `WOMEN_RULES` (2027: 76 = 32 + 44, 24 in the opening round), `artifacts/tournament_ineligible_women.json` |
+| Marker lines | as documented above | the same, each ending in ` league=women` (`WEEKLY_OK season=2027 week=4 league=women`) |
+
+How the league is routed (`database/league.py`): every statement in the code base names the men's
+tables. A men's run uses the store as it is. A women's run wraps it in `LeagueStore`, which maps
+the five table names to their `wbb_` twins in every statement before it reaches D1 (and refuses a
+statement that would still name a men's table), so no SQL is written twice. Log lines and
+summaries of a women's run therefore show the logical names (`table=ratings` means `wbb_ratings`).
+`tests/test_main_women.py` runs whole men's and women's runs against a recording store and asserts
+that neither ever names the other's tables or R2 keys.
+
+The source (`ingest/espn.py`; the module docstring has the details). ESPN's feed is mapped to the
+row shapes of the men's source, so everything after the fetch is shared:
+
+- Team and game ids are ESPN's integers. `school` is ESPN's `location` ("South Carolina"); logos are
+  ESPN's default and dark 500 px images. Conference labels are ESPN's short names, renamed to the
+  men's spelling where they differ for the same conference (`A10` -> `A-10`, `Atlantic Sun` -> `ASUN`).
+- Division I set: ESPN's `/teams?groups=50` list for the current season; for an earlier season (the
+  list is current-only) the teams that carry a conference in that season's games. The two agree
+  exactly for 2026-27 (363 teams). A side that is not in the season's teams is non-D-I, as for men's.
+- Regular season and conference tournaments are rated, nothing after Selection Sunday (NCAA, WBIT
+  and WNIT are `postseason`). A forfeit (one in 2025-26, scored 2-0) is stored as `cancelled`.
+  Bracket placeholders ("TBD at TBD") are skipped and counted in a warning. `periods` counts
+  quarters: 4 is regulation.
+- Dates: ESPN's are UTC; `game_date` and the week come from the US/Eastern date, as for men's.
+- Requests: sequential, at least 0.5 s apart, gzip, at most `ESPN_MAX_REQUESTS` (default 400) per
+  run. A full season is one request per calendar day plus three (about 130-150). The scheduled
+  Monday run does NOT re-fetch the season as the men's does: it fetches every date from the last
+  successful ingest minus 3 days (late score corrections) through the Sunday of the week being
+  published, about 11 requests, so a missed Monday is covered by the next one. It fetches the
+  whole season when the season was never ingested (a new season's first Monday), when that window
+  would exceed 45 days, or when Selection Sunday changed in the file. Consequence: the absent-game
+  guard (a stored game the source no longer lists is neutralized) and the team refresh run only in
+  a full-season ingest; run the "Backfill Games" workflow with `league` women for the season to do
+  both (for example after a schedule change that removed games).
+- Failure: any status other than 200 after the retries, a body that is not JSON, or a response or
+  event that lacks a field the adapter depends on raises (`EspnError` / `EspnSchemaError`) before
+  anything is written: the women's run ends `INGEST_FAILURE ... league=women` and publishes
+  nothing. Unknown status or season-type values are counted as the men's source's are
+  (`unknown_status`, `unknown_season_type`) and fail the run above the dropped-rows threshold.
+
+Risks of the feed: it is undocumented and unofficial, with no contract, quota header or support.
+A schema change or blocking stops the women's update only (loudly, as above); the men's job runs
+first and independently. ESPN may also revise past data; the 3-day look-back and a periodic
+full-season backfill are the mitigation. Operator overrides for women's games carry
+`"league": "women"` in `ingest/game_result_overrides.json` (entries without it are men's).
+
+Ineligible for the 2027 tournament (women's file): Mercyhurst, West Georgia, New Haven and West
+Florida, all reclassifying from Division II on the same timeline as in the men's file (all four
+are in ESPN's women's Division I list). The men's APR bans do not apply.
+
+Workflows: "Weekly Rankings" runs the men's job, then the women's (`weekly-women`), whatever the
+men's result; the women's job needs no `CBBD_API_KEY`. Each job calls the deploy hook after its
+own `WEEKLY_OK`, so the site is rebuilt when either league published. "Backfill Games", "Backfill
+Ratings" and "Test Week Run" take `league` (default men).
+
+### Women's launch checklist (operator; not executed by any code)
+
+1. Run "Apply D1 Migrations" once: it creates the five `wbb_` tables (migration `0003`). No new
+   secret is needed. Until then every women's job fails on its first statement; the men's are not
+   affected.
+2. "Backfill Games" with `league` women, season 2026 (2025-26, the prior), dry run, then `apply`;
+   then season 2027. About 150 and 125 ESPN requests (a dry run and its apply are separate
+   workflow runs, so each fetches); about 18,500 D1 rows written per season on first insert
+   (6,054 games x 3 + 363 teams), both on one day under the 100,000 limit.
+3. "Backfill Ratings" with `league` women, season 2027, weeks `all`: `destination` staging (dry
+   run, then apply), then `staging-published` to check the files under `wbb-staging/`, then
+   `production`. 363 rows per week per table; no ESPN request.
+4. Enable: nothing to switch on. Once the workflow file is on the default branch the Monday run
+   executes the women's job after the men's. If step 2 or 3 was skipped the first women's Monday
+   fetches the whole season itself, and fails with `PRIOR_FAILURE` or `CATCHUP_FAILURE` (women's
+   job only) until they are done.
+5. The site shows the women's rankings once `wbb/` has data (the selector is the site's task).
+   Add each new season to `ingest/seasons_women.json` before September, as for men's.
+
 ## Model
 
 `model/` holds the optimization (`model/README.md`: formulation, configuration, differences from
@@ -390,7 +484,8 @@ Add `database/migrations/NNNN_description.sql`, then run the "Apply D1 Migration
 - `tests.yml` - pytest on every push and pull request
 - `apply-migrations.yml` - manual D1 migration apply
 - `backfill-games.yml` - manual ingest-only backfill, dry run unless `apply` is ticked
-- `weekly-update.yml` - Monday 10:00 UTC (and manual): the weekly run, then the site deploy hook
+- `weekly-update.yml` - Monday 10:00 UTC (and manual): the men's weekly run and its deploy hook, then
+  the women's (a separate job that starts when the men's has finished, whatever its result)
 - `test-week-run.yml` - manual `main.py --staging` rehearsal of one week
 - `backfill-ratings.yml` - manual ratings-only backfill from stored games, dry run unless `apply` is ticked;
   `publish_only` republishes artifacts (all, or the tournament projection only) from stored ratings

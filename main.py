@@ -71,6 +71,13 @@ is `TOURNAMENT_FAILURE` and a non-zero exit (the run did nothing else); with the
 Staging: `--staging` writes `ratings_staging` and publishes nothing, unless `--publish-staging`,
 which publishes under `cbb-staging/` from `ratings_staging`. A staging run never touches the
 production prefix. Its ingest still writes `games` and `teams` for real.
+
+League: everything above is the men's run and is what runs without `--league`. `--league women`
+runs the same steps for women's Division I basketball: the store is wrapped so every statement
+goes to the `wbb_*` tables (`database.league`), the source is ESPN (`ingest.espn`), the config is
+`model.config.WOMEN_DEFAULT`, the artifacts go under `wbb/` (`wbb-staging/`), the tournament rules
+and ineligible teams are the women's, and every marker line ends in ` league=women`. Its ingest
+is windowed rather than the whole season on a normal Monday (`women_ingest_plan`).
 """
 from __future__ import annotations
 

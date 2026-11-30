@@ -10,6 +10,10 @@ from typing import Any
 from database.store import Store
 
 LOGO_HOST = "https://cdn.collegefootballdata.com"
+# Keys a source may set to hand over finished logo URLs (the women's adapter does). They are not
+# CollegeBasketballData field names, so a men's team never carries them.
+SOURCE_LOGO = "espnLogo"
+SOURCE_LOGO_DARK = "espnLogoDark"
 
 
 def fetch_teams(client, season: int) -> list[dict[str, Any]]:
@@ -41,8 +45,8 @@ def team_row(raw: dict[str, Any], season: int) -> dict[str, Any]:
         "primary_color": raw.get("primaryColor"),
         "secondary_color": raw.get("secondaryColor"),
         # The women's source (ingest.espn) hands over ready-made URLs; the men's never has these keys.
-        "logo": raw["logo"] if "logo" in raw else _logo(raw, "cbb-logos"),
-        "logo_dark": raw["logoDark"] if "logoDark" in raw else _logo(raw, "cbb-logos-dark"),
+        "logo": raw[SOURCE_LOGO] if SOURCE_LOGO in raw else _logo(raw, "cbb-logos"),
+        "logo_dark": raw[SOURCE_LOGO_DARK] if SOURCE_LOGO_DARK in raw else _logo(raw, "cbb-logos-dark"),
     }
 
 

@@ -51,6 +51,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ingest.espn_http import EspnClient, EspnError
+from ingest.teams import SOURCE_LOGO, SOURCE_LOGO_DARK
 from ingest.weeks import SeasonRow, week_bounds
 
 log = logging.getLogger(__name__)
@@ -276,8 +277,8 @@ def _team_row(team_id: int, team: dict, conference_id: int, conference: str) -> 
         "conference": conference,
         "primaryColor": team.get("color"),
         "secondaryColor": team.get("alternateColor"),
-        "logo": _logo(team, "default") or team.get("logo"),
-        "logoDark": _logo(team, "dark") or team.get("logoDark"),
+        SOURCE_LOGO: _logo(team, "default") or team.get("logo"),
+        SOURCE_LOGO_DARK: _logo(team, "dark") or team.get("logoDark"),
     }
 
 
