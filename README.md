@@ -337,10 +337,8 @@ listing, plus 2 puts and a listing for the tournament projection. A full-season 
    2027 weeks 1-3: 1,095), staging and production each; R2 about 5 requests per week. Weeks 1-9 of
    2026 need season 2025 stored (step 3, optional), or `allow_missing_prior` ticked. Deltas need the earlier weeks
    stored, so backfill every week from 1.
-5. Selection Sunday 2027 is confirmed: 2027-03-14 (the date in `ingest/seasons.json` is right; the
-   date decides `is_rated` and the last published week). The entry is still flagged
-   `"provisional": true`, which only logs a warning on every run: set it to `false` (the date does
-   not change, so nothing is re-rated).
+5. Selection Sunday 2027 is confirmed: 2027-03-14, as entered in `ingest/seasons.json` (the date
+   decides `is_rated` and the last published week).
 6. Enable the weekly schedule: it is active once `weekly-update.yml` is on the default branch; the
    first scheduled Monday run costs 4 API calls and the D1 rows above, and it catches up any of the
    season's earlier weeks that step 4 left without ratings (up to 4; more is a `CATCHUP_FAILURE`).

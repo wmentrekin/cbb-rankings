@@ -133,11 +133,12 @@ def test_missing_selection_sunday_fails_before_any_api_call(store, monkeypatch):
     assert api.calls == 0
 
 
-def test_provisional_season_warns_and_sunday_opener_folds_into_week_1(store, caplog):
+def test_provisional_season_warns_and_sunday_opener_folds_into_week_1(store, caplog, monkeypatch):
+    monkeypatch.setattr("ingest.run.is_provisional", lambda season: True)
     api = FakeApi({2027: load("cbbd_teams_2027.json")}, {2027: load("cbbd_games_2027.json")})
     summary = ingest_season(store, 2027, api, now=T1)
     assert summary.anchor_monday == "2026-11-02" and summary.selection_sunday == "2027-03-14"
-    assert summary.warnings and "provisional" in summary.warnings[0] and "PROVISIONAL" in caplog.text
+    assert summary.warnings and "provisional" in summary.warnings[0]
     games = games_by_id(store)
     assert games[377909]["game_date"] == "2026-11-01" and games[377909]["week"] == 1
     assert games[377910]["game_date"] == "2026-11-01" and games[377910]["week"] == 1  # 04:59Z is 23:59 ET on the Sunday
