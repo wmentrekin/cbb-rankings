@@ -77,6 +77,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import statistics
 import sys
 import time
@@ -92,10 +93,12 @@ from artifacts.r2 import (
     PublishResult,
     RankingsPublisher,
     TournamentPublisher,
+    prefix_for,
     r2_from_env,
 )
 from artifacts.rankings import build_payload, check_table
 from database import get_store
+from database.league import DEFAULT_LEAGUE, LEAGUES, MEN, league_store
 from database.store import Store, WriteStats
 from ingest.http import CbbdClient
 from ingest.overrides import (
@@ -107,7 +110,7 @@ from ingest.overrides import (
 )
 from ingest.planning import PlanningStore
 from ingest.rules import RATED_PLAYED_SQL
-from ingest.run import IngestSummary, ingest_season
+from ingest.run import IngestSummary, default_client, ingest_season, ingest_week
 from ingest.weeks import (
     SeasonConfigError,
     SeasonRow,
@@ -117,9 +120,11 @@ from ingest.weeks import (
     monday_of,
     resolve_week,
     season_for_date,
+    seasons_file,
     today_et,
+    week_bounds,
 )
-from model.config import BASKETBALL_DEFAULT
+from model.config import BASKETBALL_DEFAULT, config_for
 from model.pipeline import NoTeamsError, RatingsResult, rate_week
 from model.solve import ModelSolveError
 
@@ -183,6 +188,7 @@ class Options:
     max_catch_up: int = DEFAULT_MAX_CATCH_UP
     publish_only: bool = False
     artifact: str = "all"  # publish-only mode: "all" or "tournament"
+    league: str = DEFAULT_LEAGUE  # "men" (default) or "women": tables, source, config and R2 prefix
 
     @property
     def range_mode(self) -> bool:
@@ -194,7 +200,9 @@ class Options:
 
     @property
     def prefix(self) -> str:
-        return STAGING_PREFIX if self.staging else DEFAULT_PREFIX
+        if self.league == MEN:
+            return STAGING_PREFIX if self.staging else DEFAULT_PREFIX
+        return prefix_for(self.league, self.staging)
 
     @property
     def publishes(self) -> bool:
@@ -213,28 +221,29 @@ def in_season_months(d: date) -> bool:
     return d.month >= WINDOW_START[0] or d.month <= 3
 
 
-def _configured_selection_sunday(season: int, today: date, scheduled: bool, out: Callable[[str], None]) -> date:
+def _configured_selection_sunday(season: int, today: date, scheduled: bool, out: Callable[[str], None], league: str = MEN) -> date:
     """Selection Sunday from ingest/seasons.json. A missing entry stops an explicit request; for the
     scheduled run it is a failure whenever today is inside the season's months (so forgetting to add
     the next season is red, not months of green no-ops), a no-op outside them, with a warning in
     September and October, weeks before the first Monday run."""
+    file = "ingest/seasons.json" if league == MEN else f"ingest/{seasons_file(league).name}"
     try:
-        return load_selection_sunday(season)
+        return load_selection_sunday(season) if league == MEN else load_selection_sunday(season, league=league)
     except SeasonConfigError as exc:
         if not scheduled:
             raise RunFailure(FAILURE_MARKER, str(exc), 2) from exc
         hint = (
-            f'add "{season}": {{"selection_sunday": "YYYY-MM-DD", "provisional": true}} to ingest/seasons.json '
+            f'add "{season}": {{"selection_sunday": "YYYY-MM-DD", "provisional": true}} to {file} '
             f"(Selection Sunday is not available from the API)"
         )
         if in_season_months(today):
             raise RunFailure(
                 FAILURE_MARKER,
-                f"season {season} is not in ingest/seasons.json but {today} is inside its season (November through "
+                f"season {season} is not in {file} but {today} is inside its season (November through "
                 f"March), so nothing can be rated or published: {hint}",
             ) from exc
         if today.month in (9, 10):
-            out(f"{WARNING_MARKER}: season {season} starts in November and is not in ingest/seasons.json; {hint}. "
+            out(f"{WARNING_MARKER}: season {season} starts in November and is not in {file}; {hint}. "
                 f"From November 1 the weekly run fails until it is added.")
         raise RunNoop("outside_season", f"{today} is outside the season window (April through October); season {season} is not configured yet") from exc
 
@@ -298,10 +307,50 @@ def _lines(items: list[tuple[str, Any]], out: Callable[[str], None]) -> None:
         out(f"  {key}: {value}")
 
 
-def _ingest(store: Store, season: int, api: Any, out: Callable[[str], None]) -> tuple[IngestSummary, OverrideSummary]:
+WINDOW_INGEST_MAX_DAYS = 45  # a women's window longer than this is a full-season ingest instead
+
+
+def women_ingest_plan(store: Store, opts: Options, season: int, today: date) -> tuple[int, int] | None:
+    """The women's incremental ingest of a run: (week, lookback_days) for `ingest_week`, or None
+    when the whole season must be fetched.
+
+    ESPN serves one day per request, so the scheduled women's run does not re-fetch the season
+    (about 130 requests) every Monday as the men's does (4). It fetches the days of the target
+    week plus everything since the last successful ingest, plus `WEEKLY_LOOKBACK_DAYS` (3) more
+    for late score corrections: about 10 requests on a normal Monday, and a missed Monday is
+    covered by the next one because the window starts at the last ingest. The whole season is
+    fetched when it has no row or was never fully ingested (a new season's first Monday, or
+    before the backfill), when the window would exceed `WINDOW_INGEST_MAX_DAYS`, or when Selection
+    Sunday changed in the file (every game must be re-rated)."""
+    from ingest.espn import WEEKLY_LOOKBACK_DAYS
+
+    row = get_season_row(store, season)
+    if row is None or row.last_ingested_at is None:
+        return None
+    if row.selection_sunday != load_selection_sunday(season, league=opts.league):
+        return None
+    top = min(last_week(row), weeks_ended(row, today))
+    week = opts.week if opts.week is not None else (opts.weeks[1] if opts.weeks else top)
+    if week < 1:
+        return None
+    monday, sunday = week_bounds(row, week)
+    last_ingest = today_et(datetime.fromisoformat(row.last_ingested_at))
+    lookback = WEEKLY_LOOKBACK_DAYS + max(0, (monday - last_ingest).days)
+    if lookback + 7 > WINDOW_INGEST_MAX_DAYS:
+        return None
+    return week, lookback
+
+
+def _ingest(
+    store: Store, season: int, api: Any, out: Callable[[str], None], window: tuple[int, int] | None = None,
+) -> tuple[IngestSummary, OverrideSummary]:
     summary: IngestSummary | None = None
     try:
-        summary = ingest_season(store, season, api() if callable(api) else api)
+        client = api() if callable(api) else api
+        if window is None:
+            summary = ingest_season(store, season, client)
+        else:
+            summary = ingest_week(store, season, window[0], client, lookback_days=window[1])
         failure = None if summary.ok else "; ".join(summary.failures)
     except Exception as exc:
         log.exception("ingest failed")
@@ -389,7 +438,7 @@ def _publish(store: Store, opts: Options, season: int, week: int, r2: Any, now: 
 
 def tournament_keys_planned(opts: Options, season: int, week: int) -> list[str]:
     """The keys a tournament publish of this week writes; empty when the season has no rules."""
-    if tournament.rules_for(season) is None:
+    if tournament.rules_for(season, opts.league) is None:
         return []
     pub = TournamentPublisher(None, "(dry run)", opts.prefix)
     return [pub.week_key(season, week), pub.index_key]
@@ -437,7 +486,7 @@ def _run_week(
     """Steps e-h for one week; returns the ratings rows written."""
     started = time.perf_counter()
     try:
-        result = rate_week(store, season, week)
+        result = rate_week(store, season, week) if opts.league == MEN else rate_week(store, season, week, config_for(opts.league))
     except (ModelSolveError, NoTeamsError) as exc:
         raise RunFailure(MODEL_FAILURE_MARKER, f"season {season} week {week}: {type(exc).__name__}: {exc}") from exc
     rows = ratings_rows(result)
@@ -521,7 +570,7 @@ def _publish_only(
     only_tournament = opts.artifact == "tournament"
     out(f"PUBLISH_ONLY season={season} table={opts.table} artifact={opts.artifact} weeks={weeks[0]}-{weeks[-1]}"
         f"{' DRY RUN' if opts.dry_run else ''}")
-    has_rules = tournament.rules_for(season) is not None
+    has_rules = tournament.rules_for(season, opts.league) is not None
     failed: list[str] = []
     for week in weeks:
         stamp = now()
@@ -572,15 +621,36 @@ def _publish_only(
         f"{'(dry run: nothing published)' if opts.dry_run else ''}".rstrip())
 
 
+_MARKER_LINE_RE = re.compile(r"^[A-Z][A-Z_]+[A-Z](?=[: ]|$)")
+
+
+def _league_out(out: Callable[[str], None], league: str) -> Callable[[str], None]:
+    """`out` for a league other than men's: marker lines (`WEEKLY_OK season=... week=...`,
+    `INGEST_FAILURE: ...`) get ` league=<league>` appended; the indented detail lines do not."""
+    def tagged(line: str) -> None:
+        out(f"{line} league={league}" if _MARKER_LINE_RE.match(line) else line)
+    return tagged
+
+
 def run(
     opts: Options, *, store: Store, api: Any = None, r2: Any = None,
     today: date | None = None, now: Callable[[], datetime] | None = None,
     out: Callable[[str], None] | None = None,
 ) -> int:
-    """One run; returns the exit code. `api` is a CBBD client (or a factory), `r2` a
+    """One run; returns the exit code. `api` is the league's source client (a CBBD client for
+    men's, an `ingest.espn.EspnSource` for women's) or a factory of one, `r2` a
     (boto3 client, bucket) pair; both are built from the environment when needed and not given."""
     out = out or (lambda line: print(line, flush=True))
     now = now or (lambda: datetime.now(timezone.utc))
+    if opts.league != MEN:
+        # Women's: the same statements against the wbb_ tables, and ` league=women` at the end of
+        # every marker line. The men's run takes neither branch: its store and lines are untouched.
+        out = _league_out(out, opts.league)
+        try:
+            store = league_store(store, opts.league)
+        except Exception as exc:
+            out(f"{FAILURE_MARKER}: {type(exc).__name__}: {exc}")
+            return 1
     try:
         _run(opts, store, api, r2, today or today_et(), now, out)
         return 0
@@ -600,7 +670,7 @@ def _run(opts: Options, store: Store, api: Any, r2: Any, today: date, now: Calla
     check_table(opts.table)
     scheduled = opts.season is None and opts.week is None and not opts.range_mode
     season = opts.season if opts.season is not None else season_for_date(today)
-    selection_sunday = _configured_selection_sunday(season, today, scheduled, out)
+    selection_sunday = _configured_selection_sunday(season, today, scheduled, out, opts.league)
     if scheduled:
         start, end = season_window(selection_sunday, season)
         if not start <= today <= end:
@@ -641,7 +711,11 @@ def _run(opts: Options, store: Store, api: Any, r2: Any, today: date, now: Calla
             overrides = _overrides(store, season, out)
             ingest_lines.append(("ingest", f"skipped (--no-ingest); overrides applied: {len(overrides.applied)}"))
     else:
-        summary, overrides = _ingest(store, season, api, out)
+        window = None if opts.league == MEN else women_ingest_plan(store, opts, season, today)
+        summary, overrides = _ingest(store, season, api, out, window)
+        if opts.league != MEN:
+            ingest_lines.append(("ingest_scope", "full season" if window is None else
+                                 f"week {window[0]} and the {window[1]} days before its Monday (since the last ingest)"))
         ingest_lines += [
             ("api_calls", f"{summary.api_calls} (quota remaining {summary.quota_remaining})"),
             ("d1_rows_written_ingest", summary.total_rows_written + overrides.rows_written),
@@ -672,7 +746,7 @@ def _run(opts: Options, store: Store, api: Any, r2: Any, today: date, now: Calla
             weeks = catch_up + weeks
             ingest_lines.append(("catch_up_weeks", f"{catch_up} (no rows in {opts.table}); published in this order before week {weeks[-1]}"))
 
-    fading = [w for w in weeks if BASKETBALL_DEFAULT.prior_lambda(w) > 0]
+    fading = [w for w in weeks if config_for(opts.league).prior_lambda(w) > 0]
     if fading and not prior_season_available(store, season - 1):
         message = (
             f"season {season - 1} (the prior for season {season}) has no stored teams or rated games, but weeks "
@@ -707,6 +781,9 @@ def parse_range(text: str) -> tuple[int, int]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--league", choices=LEAGUES, default=DEFAULT_LEAGUE,
+                        help="men (default: CollegeBasketballData, the cbb/ prefix) or women (ESPN, the wbb_ tables, "
+                             "the wbb/ prefix)")
     parser.add_argument("--season", type=int, help="the year the season ends (2025-26 is 2026); default: today's season")
     parser.add_argument("--week", type=int, help="one explicit week; default: the week that ended yesterday")
     parser.add_argument("--weeks", type=parse_range, metavar="A-B", help="ratings-only mode: weeks A through B in order")
@@ -757,7 +834,7 @@ def parse_options(argv: list[str] | None = None) -> Options:
         season=args.season, week=args.week, weeks=args.weeks, all_weeks=args.all_weeks, no_ingest=args.no_ingest,
         staging=args.staging, publish_staging=args.publish_staging, dry_run=args.dry_run,
         allow_missing_prior=args.allow_missing_prior, max_catch_up=args.max_catch_up,
-        publish_only=args.publish_only, artifact=args.artifact,
+        publish_only=args.publish_only, artifact=args.artifact, league=args.league,
     )
 
 
@@ -772,7 +849,9 @@ def main(
     except Exception as exc:  # e.g. the D1 variables are missing: still a marker line, not a bare traceback
         print(f"{FAILURE_MARKER}: {type(exc).__name__}: {exc}", flush=True)
         return 1
-    return run(opts, store=store, api=api or CbbdClient, r2=r2, today=today, now=now)
+    if opts.league == MEN:
+        return run(opts, store=store, api=api or CbbdClient, r2=r2, today=today, now=now)
+    return run(opts, store=store, api=api or (lambda: default_client(opts.league)), r2=r2, today=today, now=now)
 
 
 if __name__ == "__main__":

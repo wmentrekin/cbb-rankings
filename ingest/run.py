@@ -47,6 +47,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Callable
 
 from database import get_store
+from database.league import DEFAULT_LEAGUE, LEAGUES, MEN, league_of, league_store
 from database.store import Store, WriteStats
 from ingest.derive import (
     ABSENT_FROM_SOURCE,
@@ -155,9 +156,41 @@ def _anomaly(summary: IngestSummary, code: str, game_ids: list[int]) -> None:
     ids.extend(game_ids[: max(0, MAX_IDS_PER_KIND - len(ids))])
 
 
-def _selection_sunday(season: int, summary: IngestSummary) -> date:
-    selection_sunday = load_selection_sunday(season)
-    if is_provisional(season):
+def default_client(league: str = MEN) -> Any:
+    """The source client of a league: CollegeBasketballData for men's, ESPN for women's."""
+    if league == MEN:
+        return CbbdClient()
+    from ingest.espn import EspnSource  # imported here: the men's path never loads the women's adapter
+
+    return EspnSource()
+
+
+def _is_source(client: Any) -> bool:
+    """A source object (the women's `EspnSource`) fetches and maps by itself; the men's client
+    is a plain `get(path, params)` client used through `ingest.teams` / `ingest.games`."""
+    return hasattr(client, "fetch_season_games")
+
+
+def _fetch_teams(client: Any, season: int) -> list[dict]:
+    return client.fetch_teams(season) if _is_source(client) else fetch_teams(client, season)
+
+
+def _fetch_season_games(client: Any, season: int) -> list[dict]:
+    return client.fetch_season_games(season) if _is_source(client) else fetch_season_games(client, season)
+
+
+def _fetch_week_games(client: Any, row: SeasonRow, week: int, lookback_days: int) -> list[dict]:
+    if _is_source(client):
+        return client.fetch_week_games(row, week, lookback_days)
+    return fetch_week_games(client, row, week, lookback_days)
+
+
+def _selection_sunday(season: int, summary: IngestSummary, league: str = MEN) -> date:
+    if league == MEN:
+        selection_sunday, provisional = load_selection_sunday(season), is_provisional(season)
+    else:
+        selection_sunday, provisional = load_selection_sunday(season, league=league), is_provisional(season, league=league)
+    if provisional:
         summary.warnings.append(f"Selection Sunday {selection_sunday} for season {season} is provisional")
     summary.selection_sunday = selection_sunday.isoformat()
     return selection_sunday
@@ -332,6 +365,9 @@ def _close(summary: IngestSummary, client: Any) -> None:
         summary.warnings.append(
             f"{summary.retried_writes} write(s) were retried after a timeout; rows_written may be under-counted"
         )
+    summary.warnings.extend(getattr(client, "warnings", None) or [])  # the women's source reports through here
+    if getattr(client, "placeholder_events", 0):
+        summary.warnings.append(f"{client.placeholder_events} bracket placeholder game(s) (teams to be decided) were skipped")
     if not summary.ok:
         log.error(failure_line(summary.failures))
     log.info("ingest summary: %s", json.dumps(summary.as_dict(), sort_keys=True))
@@ -356,9 +392,10 @@ def ingest_season(
     duplicate guards), and last the `last_ingested_at` stamp, only if `summary.ok`. Nothing is
     written when no teams or no games came back, and no game row when too many stored games are
     absent from the fetch (`max_absent_games`, see `max_absent`)."""
-    client = client or CbbdClient()
+    league = league_of(store)
+    client = client or default_client(league)
     summary = IngestSummary(season=season)
-    selection_sunday = _selection_sunday(season, summary)
+    selection_sunday = _selection_sunday(season, summary, league)
     existing = get_season_row(store, season)
     if existing and existing.selection_sunday != selection_sunday:
         summary.warnings.append(
@@ -366,9 +403,9 @@ def ingest_season(
             "this full-season ingest re-derives is_rated for every game, so the season is re-rated"
         )
 
-    raw_teams = fetch_teams(client, season)
+    raw_teams = _fetch_teams(client, season)
     summary.teams_fetched = len(raw_teams)
-    raw_games = fetch_season_games(client, season) if raw_teams else []
+    raw_games = _fetch_season_games(client, season) if raw_teams else []
     summary.games_fetched = len(raw_games)
     if not raw_teams:
         summary.failures.append(f"/teams returned no teams for season {season}")
@@ -420,9 +457,10 @@ def ingest_week(
     re-rate the rest of the season, run `ingest_season`."""
     if week < 1:
         raise ValueError(f"week must be >= 1, got {week}")
-    client = client or CbbdClient()
+    league = league_of(store)
+    client = client or default_client(league)
     summary = IngestSummary(season=season, week=week)
-    selection_sunday = _selection_sunday(season, summary)
+    selection_sunday = _selection_sunday(season, summary, league)
 
     row = get_season_row(store, season)
     if row is None:
@@ -447,13 +485,13 @@ def ingest_week(
     d1_ids = stored_team_ids(store, season)
     raw_teams: list[dict] = []
     if not d1_ids:
-        raw_teams = fetch_teams(client, season)
+        raw_teams = _fetch_teams(client, season)
         summary.teams_fetched = len(raw_teams)
         if not raw_teams:
             summary.failures.append(f"/teams returned no teams for season {season}")
             _close(summary, client)
             return summary
-    raw_games = fetch_week_games(client, row, week, lookback_days)
+    raw_games = _fetch_week_games(client, row, week, lookback_days)
     summary.games_fetched = len(raw_games)
     if not raw_games:
         message = f"/games returned no games for season {season} week {week}"
@@ -482,6 +520,9 @@ def main(argv: list[str] | None = None) -> int:
     week = sub.add_parser("week", help="windowed games for one week (manual)")
     week.add_argument("season", type=int)
     week.add_argument("week", type=int)
+    for sub_parser in (full, week):
+        sub_parser.add_argument("--league", choices=LEAGUES, default=DEFAULT_LEAGUE,
+                                help="men (default; CollegeBasketballData) or women (ESPN, the wbb_ tables)")
     args = parser.parse_args(argv)
     if args.mode == "season" and args.allow_absent is not None and args.allow_absent < 0:
         parser.error("--allow-absent must be >= 0")
@@ -492,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
     except OverrideFileError as exc:
         print(f"{OVERRIDE_FAILURE_MARKER}: {exc}")
         return 1
-    store = get_store()
+    store = league_store(get_store(), args.league)
     summary: IngestSummary | None = None
     failure: str | None = None
     try:

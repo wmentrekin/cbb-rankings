@@ -66,6 +66,11 @@ class PlanningStore(Store):
         self._planned: dict[tuple, dict] = {}  # (table, key values) -> row as it would be stored
 
     @property
+    def league(self) -> str:
+        """The league of the store underneath (see `database.league`)."""
+        return getattr(self._inner, "league", "men")
+
+    @property
     def estimated_rows_written(self) -> int:
         return sum(p.estimated_rows_written for p in self.plans.values())
 

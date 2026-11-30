@@ -145,3 +145,23 @@ BASKETBALL_DEFAULT = dataclasses.replace(
     # points at the full-season median; the largest 2025-26 D-I vs D-I margin was 72.
     max_gap_from_margin=20.0,
 )
+
+# Women's basketball: the men's production config with ONE difference, the same football
+# proportion applied to the women's own margins (half the median winning margin of the rated
+# D-I vs D-I games of a full season). tests/test_model_config.py pins that it is the only one.
+# Measured 2026-11-30 from ESPN's full 2025-26 season: 5,479 rated D-I vs D-I games, median winning
+# margin 12 points (mean 15.7, largest 98), so 6.0. The prior still fades at week 10: women's
+# conference play starts in week 9 as the men's does (359 of 417 games in week 9 of 2025-26).
+# Written as a mapping so that BASKETBALL_DEFAULT above stays the one place the men's value is set.
+WOMEN_OVERRIDES = {"target_gap_for_median": 6.0}
+WOMEN_DEFAULT = dataclasses.replace(BASKETBALL_DEFAULT, **WOMEN_OVERRIDES)
+
+CONFIG_BY_LEAGUE = {"men": BASKETBALL_DEFAULT, "women": WOMEN_DEFAULT}
+
+
+def config_for(league: str = "men") -> ModelConfig:
+    """The production config of a league."""
+    try:
+        return CONFIG_BY_LEAGUE[league]
+    except KeyError:
+        raise ValueError(f"no model config for league {league!r}") from None

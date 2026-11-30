@@ -40,8 +40,9 @@ def team_row(raw: dict[str, Any], season: int) -> dict[str, Any]:
         "conference": raw["conference"],
         "primary_color": raw.get("primaryColor"),
         "secondary_color": raw.get("secondaryColor"),
-        "logo": _logo(raw, "cbb-logos"),
-        "logo_dark": _logo(raw, "cbb-logos-dark"),
+        # The women's source (ingest.espn) hands over ready-made URLs; the men's never has these keys.
+        "logo": raw["logo"] if "logo" in raw else _logo(raw, "cbb-logos"),
+        "logo_dark": raw["logoDark"] if "logoDark" in raw else _logo(raw, "cbb-logos-dark"),
     }
 
 

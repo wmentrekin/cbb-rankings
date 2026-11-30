@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from artifacts.rankings import rank_rows, stored_week
+from database.league import MEN, check_league, league_of
 from database.store import Store
 
 INELIGIBLE_FILE = Path(__file__).resolve().parent / "tournament_ineligible.json"
@@ -100,14 +101,26 @@ RULES: dict[int, TournamentRules] = {
 }
 
 
-def rules_for(season: int) -> TournamentRules | None:
-    return RULES.get(int(season))
+# The women's tournament: the same 76-team format from 2026-27 (32 automatic + 44 at-large, a
+# 24-team opening round). Kept apart from RULES so the men's table is exactly what it was.
+WOMEN_RULES: dict[int, TournamentRules] = {
+    2027: TournamentRules(field=76, automatic=32, at_large=44, opening_round_automatic=12, opening_round_at_large=12),
+}
+# The women's ineligible teams: a file of its own with the same shape, so the men's file is unchanged.
+WOMEN_INELIGIBLE_FILE = Path(__file__).resolve().parent / "tournament_ineligible_women.json"
 
 
-def load_ineligible(season: int, path: Path | str | None = None) -> list[dict[str, str]]:
-    """The season's `[{"team", "reason"}]` from the file (`{"<season>": [...]}`); a season that is
-    not in the file has none. A malformed file raises `TournamentError`."""
-    path = INELIGIBLE_FILE if path is None else path
+def rules_for(season: int, league: str = MEN) -> TournamentRules | None:
+    table = RULES if check_league(league) == MEN else WOMEN_RULES
+    return table.get(int(season))
+
+
+def load_ineligible(season: int, path: Path | str | None = None, *, league: str = MEN) -> list[dict[str, str]]:
+    """The season's `[{"team", "reason"}]` from the league's file (`{"<season>": [...]}`:
+    `tournament_ineligible.json` for men's, `tournament_ineligible_women.json` for women's); a
+    season that is not in the file has none. A malformed file raises `TournamentError`."""
+    if path is None:
+        path = INELIGIBLE_FILE if check_league(league) == MEN else WOMEN_INELIGIBLE_FILE
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -228,7 +241,8 @@ def build_payload(
     """The week's projection from the STORED ratings, or None when the season has no rules. Raises
     ValueError when the week has no stored ratings, `PublishError` when its rows do not all join to
     a team (as the rankings payload does) and `TournamentError` when the rules cannot be met."""
-    rules = rules_for(season)
+    league = league_of(store)
+    rules = rules_for(season, league)
     if rules is None:
         return None
     ranked = rank_rows(stored_week(store, season, week, table))
@@ -238,5 +252,5 @@ def build_payload(
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     return {
         "season": season, "week": week, "generated_at_utc": stamp.isoformat(),
-        **build_field(rows, rules, load_ineligible(season)),
+        **build_field(rows, rules, load_ineligible(season) if league == MEN else load_ineligible(season, league=league)),
     }
