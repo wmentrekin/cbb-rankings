@@ -1,7 +1,7 @@
 artifact: plan
 feature: "tournament-projection"
 mode: "bounded-feature"
-status: draft
+status: approved
 owner_skill: work
 based_on: "docs/tournament-projection/requirements.yaml"
 
@@ -9,7 +9,7 @@ approach:
   summary: "Rules live in the pipeline (as football's playoffs do); the site only renders. Two PRs, one per repo, joined by the payload contract below."
   key_decisions:
     - "Per-week artifact so the tab follows the week selector; index rebuilt by listing, as rankings."
-    - "Rankings publish first, then tournament, in the same step; either failure is PUBLISH_FAILURE."
+    - "Owner (2026-11-30): rankings publish first; a tournament build or publish failure does NOT fail the run. It prints a TOURNAMENT_WARNING line, the run still ends WEEKLY_OK and the deploy hook still fires."
     - "Seasons are opted in by a rules table (2027: field 76, 32 AQ, 44 at-large, 12+12 Opening Round); a season without rules publishes nothing."
     - "Ineligible list is a JSON file keyed by season with team name and reason; a name that matches no team that season fails the build of the artifact loudly."
     - "Site tournament data is optional in the fetch (like playoffs): no data, no tab."
@@ -69,4 +69,4 @@ review:
 
 checkpoint:
   required_before_execution: true
-  status: pending
+  status: approved

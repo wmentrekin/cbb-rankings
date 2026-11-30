@@ -1,7 +1,7 @@
 artifact: status
 feature: "tournament-projection"
 mode: "bounded-feature"
-stage: "planning"
+stage: "execution"
 owner_skill: work
 
 objective: "Publish a weekly 76-team NCAA tournament seed-list projection from the ratings and show it as a Tournament tab on the site's basketball rankings page."
@@ -34,9 +34,9 @@ branching:
   branch_name: "claude/sleepy-tesla-rnjsvt"
 
 summary:
-  current_focus: "Pre-execution checkpoint"
+  current_focus: "Execution: T1 pipeline, T2 site, in parallel"
   last_completed: "Discovery: format confirmed, ineligible teams researched, integration points mapped"
-  current_blocker: "Awaiting owner direction at the checkpoint"
+  current_blocker: ""
 
 artifacts:
   requirements: "docs/tournament-projection/requirements.yaml"
@@ -69,15 +69,16 @@ loops:
 
 checkpoint:
   pre_execution_required: true
-  pre_execution_status: pending
+  pre_execution_status: approved
 
 blockers: []
 decisions:
   - "Owner: faithful seed lines (each Opening Round game takes one slot; slots ordered by rank; four per line)."
   - "Owner: a conference's automatic qualifier is its highest-ranked eligible team."
   - "Owner: the projection updates weekly with the rankings."
+  - "Owner: a failed projection only warns; rankings still publish and the run succeeds."
   - "Owner: ineligible teams are excluded; list researched 2026-11-30."
 
-next_action: "Owner says proceed, revise, narrow or stop."
+next_action: "Collect T1 and T2, verify, open PRs."
 next_recommended_command: "$work"
-user_input_needed: true
+user_input_needed: false
