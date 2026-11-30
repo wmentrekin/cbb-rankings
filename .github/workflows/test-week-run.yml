@@ -75,6 +75,6 @@ jobs:
           {
             echo '### Test week run (staging)'
             echo '```'
-            grep -hE '^(WEEKLY_OK|WEEKLY_NOOP|WEEKLY_FAILURE|INGEST_FAILURE|OVERRIDE_FAILURE|CATCHUP_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
+            grep -hE '^(WEEKLY_OK|WEEKLY_NOOP|TOURNAMENT_WARNING|WEEKLY_FAILURE|INGEST_FAILURE|OVERRIDE_FAILURE|CATCHUP_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

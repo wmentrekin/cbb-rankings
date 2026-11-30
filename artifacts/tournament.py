@@ -104,9 +104,10 @@ def rules_for(season: int) -> TournamentRules | None:
     return RULES.get(int(season))
 
 
-def load_ineligible(season: int, path: Path | str = INELIGIBLE_FILE) -> list[dict[str, str]]:
+def load_ineligible(season: int, path: Path | str | None = None) -> list[dict[str, str]]:
     """The season's `[{"team", "reason"}]` from the file (`{"<season>": [...]}`); a season that is
     not in the file has none. A malformed file raises `TournamentError`."""
+    path = INELIGIBLE_FILE if path is None else path
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:

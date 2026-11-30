@@ -9,6 +9,15 @@ name: Backfill Ratings
 #              staging-published  ratings_staging + the cbb-staging/ prefix in R2
 #              production         ratings + the cbb/ prefix in R2 (the site is NOT rebuilt by this
 #                                 workflow; the next Monday run or a manual deploy hook does that)
+#
+# publish_only: no          the backfill above (default)
+#               all         `main.py --publish-only`: no rating and no D1 write; the rankings and
+#                           tournament artifacts of the weeks are rebuilt from the STORED ratings
+#               tournament  the same, tournament projection only (rankings files are not rewritten):
+#                           how the projection is back-filled, or republished after a
+#                           TOURNAMENT_WARNING. A failure is TOURNAMENT_FAILURE and a red job.
+# Publish-only needs destination staging-published or production (plain staging publishes
+# nothing); unchecked `apply` is still a dry run that lists the keys and uploads nothing.
 
 on:
   workflow_dispatch:
@@ -39,6 +48,15 @@ on:
         description: 'Rate weeks 1-9 even if the prior season is not stored'
         type: boolean
         default: false
+      publish_only:
+        description: 'Republish artifacts from stored ratings without rating (needs staging-published or production)'
+        required: true
+        default: 'no'
+        type: choice
+        options:
+          - 'no'
+          - all
+          - tournament
 
 permissions:
   contents: read
@@ -76,9 +94,18 @@ jobs:
           DESTINATION: ${{ inputs.destination }}
           APPLY: ${{ inputs.apply }}
           ALLOW_MISSING_PRIOR: ${{ inputs.allow_missing_prior }}
+          PUBLISH_ONLY: ${{ inputs.publish_only }}
         run: |
           set -o pipefail
-          args=(--season "$SEASON" --no-ingest)
+          if [ "$PUBLISH_ONLY" = "no" ]; then
+            args=(--season "$SEASON" --no-ingest)
+          else
+            if [ "$DESTINATION" = "staging" ]; then
+              echo '::error::publish_only needs destination staging-published or production: plain staging publishes nothing.'
+              exit 2
+            fi
+            args=(--season "$SEASON" --publish-only --artifact "$PUBLISH_ONLY")
+          fi
           if [ "$WEEKS" = "all" ]; then args+=(--all-weeks); else args+=(--weeks "$WEEKS"); fi
           [ "$DESTINATION" != "production" ] && args+=(--staging)
           [ "$DESTINATION" = "staging-published" ] && args+=(--publish-staging)
@@ -91,6 +118,9 @@ jobs:
           {
             echo '### Backfill ratings'
             echo '```'
-            grep -hE '^(WEEKLY_OK|WEEKLY_DRY_RUN|RANGE_DONE|WEEKLY_FAILURE|OVERRIDE_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
+            grep -hE '^(WEEKLY_OK|WEEKLY_DRY_RUN|RANGE_DONE|PUBLISH_OK|PUBLISH_DONE|TOURNAMENT_WARNING|TOURNAMENT_FAILURE|WEEKLY_FAILURE|OVERRIDE_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q '^TOURNAMENT_WARNING ' output.log 2>/dev/null; then
+            grep -h '^TOURNAMENT_WARNING ' output.log | sed 's/^/::warning::/'
+          fi
