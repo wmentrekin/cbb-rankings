@@ -13,7 +13,9 @@ ratings rows do not all join to a `teams` row is refused (`PublishError`) rather
 short. `delta` is the previous rank minus the current rank, where "previous" is the greatest
 earlier week of the same season that has ratings; 0 when there is none or the team was not
 ranked then. `conference` is `teams.conference` as the source gives it (already a short display
-name); `logo` is `teams.logo_dark` or null.
+name); `logo` is `teams.logo_dark` or null. A women's team shows the logo of the men's team with
+the same ESPN id (`source_id`) in the same season when there is one, so both leagues' logos come
+from one host; a women's team with no such men's row keeps its own.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Any, Sequence
 
 from artifacts.r2 import PublishError
+from database.league import WOMEN, league_of
 from database.store import Store
 
 RATINGS_TABLES = ("ratings", "ratings_staging")  # the only tables a payload may be built from
@@ -55,7 +58,28 @@ def stored_week(store: Store, season: int, week: int, table: str = "ratings", *,
             f"that season: missing team ids {missing[:20]}{' ...' if len(missing) > 20 else ''}; not publishing a short "
             f"ranking (re-ingest the season's teams, then rerun)"
         )
-    return rows
+    mens = mens_logos(store, season)
+    return [{**r, "logo": mens.get(r["team_id"]) or r["logo"]} for r in rows] if mens else rows
+
+
+def mens_logos(store: Store, season: int) -> dict[int, str]:
+    """For the women's league: women's team id -> the men's `logo_dark` of the team with the same
+    ESPN id in `season`. Empty for the men's league. The men's table is read through the
+    unrouted store, the one deliberate cross-league read (read-only)."""
+    if league_of(store) != WOMEN:
+        return {}
+    by_source = {
+        str(r["source_id"]): r["logo_dark"]
+        for r in store.inner.query(
+            "SELECT source_id, logo_dark FROM teams WHERE season = ? AND source_id IS NOT NULL AND logo_dark IS NOT NULL",
+            [season],
+        )
+    }
+    return {
+        r["id"]: by_source[str(r["source_id"])]
+        for r in store.query("SELECT id, source_id FROM teams WHERE season = ? AND source_id IS NOT NULL", [season])
+        if str(r["source_id"]) in by_source
+    }
 
 
 def previous_week_with_data(store: Store, season: int, week: int, table: str = "ratings") -> int | None:

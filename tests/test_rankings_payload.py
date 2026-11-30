@@ -139,3 +139,22 @@ def test_builds_from_the_requested_table_only(store):
 def test_no_stored_ratings_is_an_error(store):
     with pytest.raises(ValueError, match="no stored ratings"):
         build_payload(store, 2026, 1)
+
+
+def test_womens_team_takes_the_mens_logo_with_the_same_espn_id_else_keeps_its_own(store):
+    from database.league import league_store
+
+    women = league_store(store, "women")
+    add_team(store, 900, "Duke", logo="https://mens/duke.png")       # men's ids differ from ESPN's
+    store.execute("UPDATE teams SET source_id = '150' WHERE id = 900")
+    add_team(store, 901, "Old Season", logo="https://mens/old.png", season=2025)
+    store.execute("UPDATE teams SET source_id = '77' WHERE id = 901")
+    add_team(women, 150, "Duke", logo="https://espn/150.png")
+    add_team(women, 77, "No Men's Team", logo="https://espn/77.png")  # men's match only in another season
+    add_ratings(women, 5, {150: (10.0, 3, 0), 77: (5.0, 1, 2)})
+    add_ratings(store, 5, {900: (8.0, 2, 1)})
+
+    logos = {r["team"]: r["logo"] for r in build_payload(women, 2026, 5, now=NOW)["rankings"]}
+    assert logos == {"Duke": "https://mens/duke.png", "No Men's Team": "https://espn/77.png"}
+    # The men's payload is unchanged.
+    assert [r["logo"] for r in build_payload(store, 2026, 5, now=NOW)["rankings"]] == ["https://mens/duke.png"]

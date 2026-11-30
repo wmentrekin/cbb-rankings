@@ -545,7 +545,10 @@ def test_the_womens_solve_reaches_optimal_with_osqp(store, small_rules):
 
 # -- isolation: no run of one league touches the other's tables or keys --------------------------------
 
-def test_a_whole_womens_run_never_names_a_mens_table(small_rules):
+MENS_LOGO_READ = "SELECT source_id, logo_dark FROM teams WHERE season = ? AND source_id IS NOT NULL AND logo_dark IS NOT NULL"
+
+
+def test_a_whole_womens_run_names_a_mens_table_only_to_read_logos(small_rules):
     spy = SpyStore()
     assert ingest_season(league_store(spy, "women"), 2026, EspnSource(FakeEspn())).ok
     s3 = FakeS3()
@@ -554,7 +557,9 @@ def test_a_whole_womens_run_never_names_a_mens_table(small_rules):
     assert go(Options(league="women", season=2027, week=4, staging=True, publish_staging=True), spy, EspnSource(FakeEspn()), s3)[0] == 0
     assert go(Options(league="women", season=2027, all_weeks=True, no_ingest=True, dry_run=True), spy, None, s3)[0] == 0
     assert go(Options(league="women", season=2027, all_weeks=True, publish_only=True), spy, None, s3)[0] == 0
-    assert_only_womens_tables(spy.statements)
+    # The one cross-league statement: the publish step reads the men's logos (artifacts.rankings).
+    assert MENS_LOGO_READ in spy.statements
+    assert_only_womens_tables([s for s in spy.statements if s != MENS_LOGO_READ])
     assert len(spy.statements) > 100
     for table in ("seasons", "teams", "games", "ratings", "ratings_staging"):
         assert n(spy, table) == 0

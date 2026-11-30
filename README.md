@@ -375,6 +375,10 @@ tables. A men's run uses the store as it is. A women's run wraps it in `LeagueSt
 the five table names to their `wbb_` twins in every statement before it reaches D1 (and refuses a
 statement that would still name a men's table), so no SQL is written twice. Log lines and
 summaries of a women's run therefore show the logical names (`table=ratings` means `wbb_ratings`).
+One statement crosses leagues on purpose, read-only: when a women's week is published,
+`artifacts.rankings.mens_logos` reads the men's `teams.logo_dark` and each women's team shows the
+logo of the men's team with the same ESPN id (its own ESPN logo when there is none), so both
+leagues' logos come from one host.
 `tests/test_main_women.py` runs whole men's and women's runs against a recording store and asserts
 that neither ever names the other's tables or R2 keys.
 
