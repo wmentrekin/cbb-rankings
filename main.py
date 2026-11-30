@@ -405,9 +405,13 @@ def _publish_tournament(store: Store, opts: Options, season: int, week: int, r2:
     return TournamentPublisher(client, bucket, opts.prefix).publish(payload, now)
 
 
-def _tournament_warning(season: int, week: int, exc: Exception, out: Callable[[str], None]) -> None:
+def _tournament_warning(season: int, week: int, exc: Exception, out: Callable[[str], None], dry_run: bool = False) -> None:
     log.warning("tournament projection failed for season %s week %s", season, week, exc_info=exc)
     reason = " ".join(f"{type(exc).__name__}: {exc}".split())  # one line whatever the message holds
+    if dry_run:
+        out(f"{TOURNAMENT_WARNING_MARKER} season={season} week={week}: {reason}; dry run, nothing was published: "
+            f"the projection of this week would not be published")
+        return
     out(f"{TOURNAMENT_WARNING_MARKER} season={season} week={week}: {reason}; the rankings ARE published and the run "
         f"continues; republish the projection with --publish-only --artifact tournament")
 
@@ -518,6 +522,7 @@ def _publish_only(
     out(f"PUBLISH_ONLY season={season} table={opts.table} artifact={opts.artifact} weeks={weeks[0]}-{weeks[-1]}"
         f"{' DRY RUN' if opts.dry_run else ''}")
     has_rules = tournament.rules_for(season) is not None
+    failed: list[str] = []
     for week in weeks:
         stamp = now()
         done: list[str] = []
@@ -543,12 +548,14 @@ def _publish_only(
                 done.append("tournament")
             except Exception as exc:
                 if only_tournament:
+                    # Keep going: one unbuildable week must not block the rest of a backfill. The
+                    # run still fails at the end, naming every week that did.
                     reason = " ".join(f"{type(exc).__name__}: {exc}".split())
-                    raise RunFailure(
-                        TOURNAMENT_FAILURE_MARKER,
-                        f"season={season} week={week}: {reason}; the projection of this week is not (fully) published",
-                    ) from exc
-                _tournament_warning(season, week, exc, out)
+                    log.warning("tournament projection failed for season %s week %s", season, week, exc_info=exc)
+                    failed.append(f"week={week}: {reason}")
+                    continue
+                else:
+                    _tournament_warning(season, week, exc, out, dry_run=opts.dry_run)
         note = "" if has_rules else f" (season {season} has no tournament rules: no projection)"
         if opts.dry_run:
             out(f"{DRY_RUN_MARKER} season={season} week={week} publish-only artifacts={','.join(done) or 'none'}{note}")
@@ -556,6 +563,11 @@ def _publish_only(
         else:
             _lines([("artifact_keys", keys or "nothing")], out)
             out(f"{PUBLISH_OK_MARKER} season={season} week={week} artifacts={','.join(done) or 'none'}{note}")
+    if failed:
+        raise RunFailure(
+            TOURNAMENT_FAILURE_MARKER,
+            f"season={season} {'; '.join(failed)}; the projection of these weeks is not (fully) published",
+        )
     out(f"{PUBLISH_DONE_MARKER} season={season} weeks={weeks[0]}-{weeks[-1]} artifact={opts.artifact} "
         f"{'(dry run: nothing published)' if opts.dry_run else ''}".rstrip())
 

@@ -249,9 +249,15 @@ def test_publish_only_all_republishes_both_artifacts_from_stored_ratings(store, 
 
 def test_publish_only_all_weeks(store, published, monkeypatch):
     monkeypatch.setitem(tournament.RULES, 2026, RULES_2026)
-    # weeks 1-19 have ended but only 10-11 are stored: the first week without ratings fails loudly
+    # weeks 1-19 have ended but only 10-11 are stored: the stored weeks are published, every week
+    # without ratings is named, and the run fails at the end
     code, lines = go(Options(season=2026, all_weeks=True, publish_only=True, artifact="tournament"), store, NoApi(), published)
-    assert code == 1 and published.puts == []
+    assert code == 1
+    assert {"cbb/tournament/2026/week-10.json", "cbb/tournament/2026/week-11.json"} <= set(published.puts)
+    assert [ln for ln in lines if ln.startswith("PUBLISH_OK")] == [
+        "PUBLISH_OK season=2026 week=10 artifacts=tournament", "PUBLISH_OK season=2026 week=11 artifacts=tournament"]
+    assert "week=9: ValueError" in lines[-1] and "week=12: ValueError" in lines[-1]
+    assert not any(ln.startswith("PUBLISH_DONE") for ln in lines)
     assert lines[-1].startswith("TOURNAMENT_FAILURE: season=2026 week=1: ValueError: no stored ratings in ratings for season 2026 week 1")
 
 
@@ -272,8 +278,11 @@ def test_publish_only_tournament_failure_exits_nonzero_with_its_marker(store, pu
 def test_publish_only_all_keeps_the_weekly_policy_rankings_fail_projection_warns(store, published, monkeypatch, ineligible):
     monkeypatch.setitem(tournament.RULES, 2026, RULES_2026)
     ineligible.write_text(json.dumps({"2026": [{"team": "No Such School", "reason": "typo"}]}))
+    code, lines = go(Options(season=2026, week=10, publish_only=True, dry_run=True), store, NoApi(), published)
+    assert code == 0 and published.puts == []
+    assert any(ln.startswith("TOURNAMENT_WARNING season=2026 week=10: ") and "nothing was published" in ln for ln in lines)
     code, lines = go(Options(season=2026, week=10, publish_only=True), store, NoApi(), published)
-    assert code == 0 and any(ln.startswith("TOURNAMENT_WARNING season=2026 week=10: ") for ln in lines)
+    assert code == 0 and any(ln.startswith("TOURNAMENT_WARNING season=2026 week=10: ") and "ARE published" in ln for ln in lines)
     assert lines[-2] == "PUBLISH_OK season=2026 week=10 artifacts=rankings"
     published.fail_put_on = "rankings/index.json"
     code, lines = go(Options(season=2026, week=10, publish_only=True), store, NoApi(), published)
