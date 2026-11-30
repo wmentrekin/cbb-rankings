@@ -1,0 +1,83 @@
+artifact: status
+feature: "tournament-projection"
+mode: "bounded-feature"
+stage: "planning"
+owner_skill: work
+
+objective: "Publish a weekly 76-team NCAA tournament seed-list projection from the ratings and show it as a Tournament tab on the site's basketball rankings page."
+
+repository_sync:
+  completed_before_work: true
+  checked_at: "2026-11-30"
+  repositories:
+    - path: "/home/user/cbb-rankings"
+      remote: "wmentrekin/cbb-rankings"
+      relevant_branch: "main"
+      remote_commit_after_fetch: "3a8168a"
+      local_commit_after: "3a8168a"
+      result: "current"
+      notes: "Working branch claude/sleepy-tesla-rnjsvt restarted from main (PR 3 merged) and pushed."
+    - path: "/home/user/personal-site"
+      remote: "wmentrekin/personal-site"
+      relevant_branch: "main"
+      remote_commit_after_fetch: "3ebfa07"
+      local_commit_after: "3ebfa07"
+      result: "current"
+      notes: "Working branch restarted from main (PR 37 merged the shared rankings components and the basketball page) and pushed."
+    - path: "/home/user/cfb-rankings"
+      remote: "wmentrekin/cfb-rankings"
+      relevant_branch: "main"
+      result: "read-only reference"
+      notes: "Not modified. artifacts/playoffs.py read as the model for a rules-in-pipeline artifact."
+
+branching:
+  branch_name: "claude/sleepy-tesla-rnjsvt"
+
+summary:
+  current_focus: "Pre-execution checkpoint"
+  last_completed: "Discovery: format confirmed, ineligible teams researched, integration points mapped"
+  current_blocker: "Awaiting owner direction at the checkpoint"
+
+artifacts:
+  requirements: "docs/tournament-projection/requirements.yaml"
+  plan: "docs/tournament-projection/plan.yaml"
+  implementation_report: null
+
+pr:
+  number: null
+  url: null
+  status: "not_opened"
+
+agents:
+  - id: "orchestrator"
+    role: "orchestrator"
+    status: "active"
+    stage: "planning"
+    task: "Plan and checkpoint"
+  - id: "platform-researcher-1"
+    role: "platform-researcher"
+    status: "done"
+    task: "Ineligible teams 2026-27, conference automatic bids, dates"
+  - id: "repo-researcher-1"
+    role: "repo-researcher"
+    status: "done"
+    task: "Integration map: pipeline publish step and the site's Playoffs view"
+
+loops:
+  planning_review: {count: 0, max: 2}
+  execution_verification: {count: 0, max: 2}
+
+checkpoint:
+  pre_execution_required: true
+  pre_execution_status: pending
+
+blockers: []
+decisions:
+  - "Owner: faithful seed lines (each Opening Round game takes one slot; slots ordered by rank; four per line)."
+  - "Owner: a conference's automatic qualifier is its highest-ranked eligible team."
+  - "Owner: the projection updates weekly with the rankings."
+  - "Owner: ineligible teams are excluded; list researched 2026-11-30."
+
+next_action: "Owner says proceed, revise, narrow or stop."
+next_recommended_command: "$work"
+user_input_needed: true
