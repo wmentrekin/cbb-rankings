@@ -1,0 +1,37 @@
+artifact: plan
+feature: "womens-basketball"
+mode: "large-initiative"
+status: approved
+owner_skill: work
+approach:
+  summary: "A league dimension (men, women) through the pipeline. Women's gets its own ingest adapter (ESPN), its own tables in the same D1 database and its own R2 prefix; model, projection, publisher and site views are shared."
+  key_decisions:
+    - "Tables: wbb_seasons, wbb_teams, wbb_games, wbb_ratings, wbb_ratings_staging, same columns as the men's tables, created by a new migration. Men's tables untouched."
+    - "R2: wbb/ (staging wbb-staging/), same key layout and JSON shapes as cbb/, including tournament/."
+    - "Weekly workflow: men's and women's as separate jobs; one failing never blocks the other; the deploy hook fires if either published."
+    - "Model: same config as men's except target_gap_for_median = half the women's median margin, measured from a full season and reported to the owner before it is fixed. Prior fade week 10 unless the schedule data says conference play starts elsewhere; report it."
+    - "Site: a league selector on the basketball page; men's is server-rendered as today, women's loads client-side; no women's data in the build means no selector."
+probe_findings_2026_11_30:
+  - "GET https://site.api.espn.com/apis/site/v2/sports/basketball/womens-college-basketball/scoreboard?dates=YYYYMMDD&groups=50&limit=500 works, no key, ~1 MB per busy day. Date RANGES return 400: one request per day."
+  - "leagues[0].calendar lists the season's game days (123 for 2026-27); leagues[0].season has year (2027 = 2026-27), startDate, endDate."
+  - "Event: id, date (UTC), season {year, type 2 regular / 3 postseason, slug}; competitions[0]: neutralSite, conferenceCompetition, type.abbreviation (STD/TRNMNT), notes[].headline (e.g. 'Big East Tournament - Quarterfinal'), status.type {name STATUS_FINAL / STATUS_CANCELED / ..., completed}; competitors[]: homeAway, score (string), winner, team {id, location, displayName, shortDisplayName, conferenceId, logo, logoDark}."
+  - "Conference tournaments are season type 2 with conferenceCompetition true (as in the men's source, where they are 'regular')."
+  - "Non-Division I opponents appear with no conferenceId and often no logo. Division I = the /teams?groups=50&limit=1000 list (363 teams; logos[] has rel 'default' and 'dark')."
+  - "/scoreboard/conferences?groups=50 maps conference ids to names: 32 conferences plus the 'Division I' group (id 50). Labels differ slightly from the men's source (A10, Atlantic Sun): map them to the men's labels where the conference is the same."
+  - "Saved responses: /tmp/claude-0/-home-user/230200a2-ec2a-5a04-bdc2-6d8879cb32db/scratchpad/espn/"
+research:
+  - "Women's 2027 tournament: 76 teams, 32 automatic + 44 at-large, 24-team opening round; Selection Sunday 2027-03-14; 2026 was 2026-03-15 (NCAA)."
+  - "Seasons opened 2025-11-03 and about 2026-11-01/02."
+  - "Ineligible 2026-27: New Haven and West Florida confirmed; Mercyhurst and West Georgia unconfirmed for women's (verify they sponsor women's basketball: check the ESPN team list); no women's APR bans found. Saint Francis (PA) left Division I."
+execution_batches:
+  - id: "W1"
+    title: "Pipeline: league dimension, ESPN ingest, women's tables, artifacts, workflows"
+    assigned_domain: "data-engineer"
+  - id: "W2"
+    title: "Site: league selector on the basketball page"
+    assigned_domain: "frontend-engineer"
+risks:
+  - "ESPN is undocumented: schema changes or blocking stop the women's update only."
+  - "One request per day: a season backfill is about 125 requests; pace them."
+  - "Regression risk to the live men's pipeline from generalising shared code: men's tests must pass unmodified and men's keys, SQL and payload bytes must be identical."
+checkpoint: {required_before_execution: true, status: approved}

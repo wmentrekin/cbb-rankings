@@ -1,0 +1,36 @@
+artifact: status
+feature: "womens-basketball"
+mode: "large-initiative"
+stage: "execution"
+owner_skill: work
+objective: "Women's Division I rankings and tournament projection alongside the men's: same model, same artifacts, a Men's/Women's selector on the site."
+repository_sync:
+  completed_before_work: true
+  checked_at: "2026-11-30"
+  repositories:
+    - {path: "/home/user/cbb-rankings", remote: "wmentrekin/cbb-rankings", local_commit_after: "356428c", result: "current"}
+    - {path: "/home/user/personal-site", remote: "wmentrekin/personal-site", local_commit_after: "db9c6c9", result: "current"}
+branching:
+  branch_name: "claude/sleepy-tesla-rnjsvt"
+summary:
+  current_focus: "Execution: W1 pipeline, W2 site, in parallel"
+  last_completed: "Source research and live ESPN probe; owner approved the plan with storage changed to new tables in the same database"
+  current_blocker: ""
+artifacts:
+  requirements: null
+  plan: "docs/womens-basketball/plan.yaml"
+pr: {number: null, url: null, status: "not_opened"}
+loops:
+  planning_review: {count: 0, max: 2}
+  execution_verification: {count: 0, max: 2}
+checkpoint:
+  pre_execution_required: true
+  pre_execution_status: approved
+decisions:
+  - "Owner: ESPN's unofficial scoreboard feed is the women's source."
+  - "Owner: same D1 database, new tables for women's (no new secret or database to wire up)."
+  - "Owner: a Men's/Women's dropdown to the left of Season and Week on the existing basketball page, for Rankings and Tournament."
+  - "Men's pipeline, tables, keys and published files must not change."
+  - "No writes to production D1 or R2 for women's until the owner approves the launch."
+next_action: "Collect W1 and W2, verify, report; PRs when the owner asks."
+user_input_needed: false
