@@ -58,7 +58,7 @@ def test_the_last_step_always_writes_the_markers_to_the_job_summary(name):
 
 def test_weekly_triggers_inputs_and_secrets():
     text, doc = load("weekly-update.yml")
-    assert doc["on"]["schedule"] == [{"cron": "0 10 * * 1"}]  # Monday 10:00 UTC
+    assert doc["on"]["schedule"] == [{"cron": "17 10 * * 1"}]  # Monday 10:17 UTC
     assert set(doc["on"]["workflow_dispatch"]["inputs"]) == {"season", "week"}
     assert all(not i["required"] for i in doc["on"]["workflow_dispatch"]["inputs"].values())
     env = step(doc, "Run weekly update")["env"]
