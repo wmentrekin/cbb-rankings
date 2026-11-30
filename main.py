@@ -343,14 +343,17 @@ def women_ingest_plan(store: Store, opts: Options, season: int, today: date) -> 
 
 def _ingest(
     store: Store, season: int, api: Any, out: Callable[[str], None], window: tuple[int, int] | None = None,
+    now: Callable[[], datetime] | None = None,
 ) -> tuple[IngestSummary, OverrideSummary]:
     summary: IngestSummary | None = None
     try:
         client = api() if callable(api) else api
-        if window is None:
+        if now is None:  # men's: exactly the call it always was
             summary = ingest_season(store, season, client)
+        elif window is None:
+            summary = ingest_season(store, season, client, now=now)
         else:
-            summary = ingest_week(store, season, window[0], client, lookback_days=window[1])
+            summary = ingest_week(store, season, window[0], client, lookback_days=window[1], now=now)
         failure = None if summary.ok else "; ".join(summary.failures)
     except Exception as exc:
         log.exception("ingest failed")
@@ -712,7 +715,8 @@ def _run(opts: Options, store: Store, api: Any, r2: Any, today: date, now: Calla
             ingest_lines.append(("ingest", f"skipped (--no-ingest); overrides applied: {len(overrides.applied)}"))
     else:
         window = None if opts.league == MEN else women_ingest_plan(store, opts, season, today)
-        summary, overrides = _ingest(store, season, api, out, window)
+        # The women's ingest is stamped with the run's clock: the next window starts from that stamp.
+        summary, overrides = _ingest(store, season, api, out, window, None if opts.league == MEN else now)
         if opts.league != MEN:
             ingest_lines.append(("ingest_scope", "full season" if window is None else
                                  f"week {window[0]} and the {window[1]} days before its Monday (since the last ingest)"))
