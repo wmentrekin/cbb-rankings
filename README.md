@@ -184,6 +184,8 @@ Markers (printed on their own line; each stops the run and exits non-zero unless
 | --- | --- |
 | `WEEKLY_NOOP: <code>: <why>` | exit 0, nothing done, no API call, no deploy hook. Codes: `outside_season` (April through October, or after the Sunday following Selection Sunday), `no_week_to_publish` (week 1 has not ended, or the Selection Sunday week was already published) |
 | `WEEKLY_WARNING: ...` | exit 0 (printed before a `WEEKLY_NOOP`): in September or October the upcoming season is not in `ingest/seasons.json`; add it now, because from November 1 the run fails. Repeated as a job annotation |
+| `TOURNAMENT_WARNING season=S week=W: ...` | exit 0, the run continues to `WEEKLY_OK`: the tournament projection of that week could not be built or uploaded (rankings are published). Fix the cause and republish with `--publish-only --artifact tournament`. Repeated as a job annotation |
+| `TOURNAMENT_FAILURE` | only with `--publish-only --artifact tournament`: the projection could not be built or uploaded; non-zero exit |
 | `INGEST_FAILURE` | `IngestSummary.ok` is false, or the fetch raised (including the quota floor); nothing after it runs, so stale ratings are never republished. Rows the ingest already wrote stay, but the overrides are re-applied first |
 | `OVERRIDE_FAILURE` | an override entry or the file failed; the run stops before the model (a known-wrong game would be rated) |
 | `CATCHUP_FAILURE` | more earlier weeks without ratings than `--max-catch-up` (4): run the "Backfill Ratings" workflow for the season, then rerun |
@@ -228,10 +230,87 @@ leaves them alone); the index is rebuilt by listing the bucket. Publishing never
 refused (`PUBLISH_FAILURE` naming the missing team ids) rather than published short.
 Typical size: about 85 KB per week file (365 teams, indented JSON), 1.6 MB for a 19-week season.
 
+### Tournament projection
+
+For seasons with rules (`RULES` in `artifacts/tournament.py`; 2026-27, season 2027, is the first:
+earlier seasons used a 68-team format and get no artifact, silently), every published week also
+gets the NCAA tournament field its rankings would select, built from the same stored rows as the
+rankings payload (so `rank` is the published rank). No API call, no table.
+
+```
+cbb/tournament/{season}/week-{WW}.json   cbb/tournament/index.json   (same shape as the rankings index)
+```
+
+There are no `latest.json` files for the projection; the index, rebuilt by listing
+`cbb/tournament/`, names the latest season and week. Staging runs use `cbb-staging/tournament/`.
+
+Rules for 2027 (76 teams):
+
+- Ineligible teams are removed from consideration entirely; everyone else keeps the real rank.
+- 32 automatic qualifiers: the highest-ranked eligible team of each conference. If the number of
+  conferences with an eligible team is not 32 the build fails instead of publishing a wrong-sized
+  field. A team without a conference is never an automatic qualifier but can be at-large.
+- 44 at-large: the next highest-ranked eligible teams.
+- Opening Round: the 12 lowest-ranked automatic qualifiers and the 12 lowest-ranked at-large teams,
+  each group sorted by rank and paired by adjacency (1-2, 3-4, ...): 6 + 6 games.
+- Seed lines: 52 direct teams + 12 games = 64 slots, a game placed at its better team's rank, slots
+  ordered by rank, four per line, seeds 1-16.
+- `last_four_in`: the 4 lowest-ranked at-large teams; `first_four_out`: the next 4 eligible teams.
+
+```
+{season, week, generated_at_utc,
+ format: {field: 76, automatic: 32, at_large: 44, opening_round: 24},      opening_round counts teams (12 games)
+ seed_lines: [{seed, slots: [{kind: "direct" | "opening_round", teams: [T]}]}],   16 lines x 4 slots; a game has 2 teams, better-ranked first
+ last_four_in: [T], first_four_out: [T],                                  first_four_out teams have bid null
+ conference_bids: [{conference, bids}],                                   bids descending, then name
+ ineligible: [{team, conference, reason}]}
+T = {team, conference, logo, record, rank, bid: "automatic" | "at_large" | null}
+```
+
+Ineligible teams live in `artifacts/tournament_ineligible.json`, keyed by season:
+
+```json
+{"2027": [{"team": "Detroit Mercy", "reason": "APR postseason ban"}]}
+```
+
+`team` must be the exact `teams.school` spelling (the `team` shown in the rankings). To amend the
+list, edit the file (add or remove an entry, or add a season key), commit, and republish the weeks
+already out with the publish-only command below. A listed name that matches no team in the week's
+rankings fails the projection of that week, naming it, so a typo cannot let an ineligible team in.
+The 2027 list: Mercyhurst, West Georgia, New Haven, West Florida (reclassifying from Division II)
+and Detroit Mercy, Alabama A&M (APR postseason bans).
+
+Failure policy (owner decision): in the weekly run the projection is published after the rankings,
+and a failure to build or upload it does NOT fail the run. It prints one line
+
+```
+TOURNAMENT_WARNING season=2027 week=12: <reason>; ...
+```
+
+(a warning annotation in the workflow), the run still ends `WEEKLY_OK` and the site is rebuilt with
+the new rankings; the site then shows no projection for that week until it is republished.
+
+Publish-only mode and the projection backfill: `--publish-only` (with `--season` and `--week`,
+`--weeks A-B` or `--all-weeks`) skips ingest and rating and writes nothing to D1; it rebuilds the
+artifacts of those weeks from the stored ratings and uploads them. `--artifact tournament` limits it
+to the projection, so rankings files are not rewritten:
+
+```
+uv run python main.py --season 2027 --all-weeks --publish-only --artifact tournament --dry-run   # builds, lists keys, uploads nothing
+uv run python main.py --season 2027 --all-weeks --publish-only --artifact tournament
+```
+
+or the "Backfill Ratings" workflow with `publish_only` = `tournament` (or `all`), `destination`
+production (or staging-published), dry run unless `apply` is ticked; it does not rebuild the site.
+Each week prints `PUBLISH_OK season=S week=W artifacts=...`, the run ends with `PUBLISH_DONE`. With
+`--artifact tournament` a failure is `TOURNAMENT_FAILURE` and a non-zero exit; with the default
+`--artifact all` a rankings failure is `PUBLISH_FAILURE` and a projection failure stays a
+`TOURNAMENT_WARNING`. With `--staging` it needs `--publish-staging` (reads `ratings_staging`).
+
 Budgets: a Monday run is 4 CBBD calls; D1 rows written are the changed games (1 row each, more only
 when `week` or `is_rated` change), 365 `ratings` rows (WITHOUT ROWID, one row per insert) and the
 season stamp, roughly 1,500 (changed-row costs are unverified against real D1); R2 is 4 puts and a
-listing. A full-season ratings backfill is 365 x 19 = 6,935 D1 rows and no API call.
+listing, plus 2 puts and a listing for the tournament projection. A full-season ratings backfill is 365 x 19 = 6,935 D1 rows and no API call.
 
 ### Launch checklist (operator; not executed by any code)
 
@@ -258,8 +337,8 @@ listing. A full-season ratings backfill is 365 x 19 = 6,935 D1 rows and no API c
    2027 weeks 1-3: 1,095), staging and production each; R2 about 5 requests per week. Weeks 1-9 of
    2026 need season 2025 stored (step 3, optional), or `allow_missing_prior` ticked. Deltas need the earlier weeks
    stored, so backfill every week from 1.
-5. Confirm Selection Sunday 2027 in `ingest/seasons.json` (currently `provisional`; the date decides
-   `is_rated` and the last published week). After a correction run `ingest.run season 2027`.
+5. Selection Sunday 2027 is confirmed: 2027-03-14, as entered in `ingest/seasons.json` (the date
+   decides `is_rated` and the last published week).
 6. Enable the weekly schedule: it is active once `weekly-update.yml` is on the default branch; the
    first scheduled Monday run costs 4 API calls and the D1 rows above, and it catches up any of the
    season's earlier weeks that step 4 left without ratings (up to 4; more is a `CATCHUP_FAILURE`).
@@ -313,7 +392,8 @@ Add `database/migrations/NNNN_description.sql`, then run the "Apply D1 Migration
 - `backfill-games.yml` - manual ingest-only backfill, dry run unless `apply` is ticked
 - `weekly-update.yml` - Monday 10:00 UTC (and manual): the weekly run, then the site deploy hook
 - `test-week-run.yml` - manual `main.py --staging` rehearsal of one week
-- `backfill-ratings.yml` - manual ratings-only backfill from stored games, dry run unless `apply` is ticked
+- `backfill-ratings.yml` - manual ratings-only backfill from stored games, dry run unless `apply` is ticked;
+  `publish_only` republishes artifacts (all, or the tournament projection only) from stored ratings
 
 Operator note on concurrency: `weekly-update.yml`, `backfill-games.yml`, `backfill-ratings.yml` and
 `test-week-run.yml` share the concurrency group `weekly-rankings` (`cancel-in-progress: false`), so two

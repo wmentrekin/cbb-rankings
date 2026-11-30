@@ -102,8 +102,9 @@ def test_backfill_ratings_is_a_dry_run_in_staging_by_default():
     text, doc = load("backfill-ratings.yml")
     assert "schedule" not in doc["on"]
     inputs = doc["on"]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"season", "weeks", "destination", "apply", "allow_missing_prior"}
+    assert set(inputs) == {"season", "weeks", "destination", "apply", "allow_missing_prior", "publish_only"}
     assert inputs["apply"]["default"] is False and inputs["destination"]["default"] == "staging"
+    assert inputs["publish_only"]["default"] == "no" and inputs["publish_only"]["options"] == ["no", "all", "tournament"]
     assert inputs["destination"]["options"] == ["staging", "staging-published", "production"]
     run = step(doc, "Backfill ratings")["run"]
     assert "--no-ingest" in run and "--dry-run" in run and 'APPLY" != "true"' in run
@@ -125,7 +126,39 @@ def test_weekly_workflow_documents_the_one_pending_run_limitation_and_surfaces_w
     assert "ONE pending run per group" in text and "cancels an older pending one" in text
     assert "Only one run can wait in the group" in text
     run = steps(doc)[-1]["run"]
-    for marker in ("CATCHUP_FAILURE", "WEEKLY_WARNING"):
+    for marker in ("CATCHUP_FAILURE", "WEEKLY_WARNING", "TOURNAMENT_WARNING"):
         assert marker in run
     assert "::warning::" in run
     assert text.count("cancel-in-progress: false") == 1 and doc["concurrency"]["group"] == "weekly-rankings"
+
+
+def test_backfill_ratings_publish_only_is_opt_in_and_still_a_dry_run_by_default():
+    text, doc = load("backfill-ratings.yml")
+    main_step = step(doc, "Backfill ratings")
+    run = main_step["run"]
+    assert main_step["env"]["PUBLISH_ONLY"] == "${{ inputs.publish_only }}"
+    assert 'if [ "$PUBLISH_ONLY" = "no" ]; then' in run  # the default keeps the ratings backfill command
+    assert 'args=(--season "$SEASON" --no-ingest)' in run
+    assert 'args=(--season "$SEASON" --publish-only --artifact "$PUBLISH_ONLY")' in run
+    assert run.count("--dry-run") == 1 and run.index("--publish-only") < run.index("--dry-run")  # one dry-run switch for both modes
+    assert '"$DESTINATION" = "staging" ]' in run and "exit 2" in run  # plain staging publishes nothing
+    assert "curl" not in text and "PERSONAL_SITE_DEPLOY_HOOK_URL" not in text  # no deploy hook here
+    summary = steps(doc)[-1]["run"]
+    for marker in ("PUBLISH_OK", "PUBLISH_DONE", "TOURNAMENT_WARNING", "TOURNAMENT_FAILURE"):
+        assert marker in summary
+
+
+def test_the_tournament_warning_never_gates_the_deploy_hook_and_is_surfaced():
+    text, doc = load("weekly-update.yml")
+    detect = step(doc, "Detect a publish")["run"]
+    assert "TOURNAMENT" not in detect  # the hook keys on WEEKLY_OK alone
+    summary = steps(doc)[-1]["run"]
+    assert "grep -hE '^(WEEKLY_WARNING|TOURNAMENT_WARNING)' output.log | sed 's/^/::warning::/'" in summary
+    _, staging = load("test-week-run.yml")
+    assert "TOURNAMENT_WARNING" in steps(staging)[-1]["run"]
+
+
+def test_the_workflow_marker_lists_use_the_names_main_defines():
+    import main
+    assert (main.TOURNAMENT_WARNING_MARKER, main.TOURNAMENT_FAILURE_MARKER) == ("TOURNAMENT_WARNING", "TOURNAMENT_FAILURE")
+    assert (main.PUBLISH_OK_MARKER, main.PUBLISH_DONE_MARKER, main.OK_MARKER) == ("PUBLISH_OK", "PUBLISH_DONE", "WEEKLY_OK")

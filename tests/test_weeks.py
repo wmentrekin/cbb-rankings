@@ -130,11 +130,15 @@ def test_resolve_week_across_new_year_and_with_sunday_opener_season():
 
 
 # --- selection_sunday file -----------------------------------------------------------------
-def test_selection_sunday_known_and_provisional(caplog):
+def test_selection_sunday_known_and_provisional(caplog, tmp_path):
     assert load_selection_sunday(2026) == date(2026, 3, 15)
-    assert not [r for r in caplog.records if "PROVISIONAL" in r.message]
     assert load_selection_sunday(2027) == date(2027, 3, 14)
-    assert "PROVISIONAL" in caplog.text and weeks.is_provisional(2027) and not weeks.is_provisional(2026)
+    assert not [r for r in caplog.records if "PROVISIONAL" in r.message]
+    assert not weeks.is_provisional(2027) and not weeks.is_provisional(2026)
+    path = tmp_path / "seasons.json"
+    path.write_text(json.dumps({"2028": {"selection_sunday": "2028-03-12", "provisional": True}}))
+    assert load_selection_sunday(2028, path) == date(2028, 3, 12)
+    assert "PROVISIONAL" in caplog.text and weeks.is_provisional(2028, path)
 
 
 def test_missing_season_names_the_file_and_the_fix():

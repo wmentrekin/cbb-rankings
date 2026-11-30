@@ -112,10 +112,12 @@ jobs:
           {
             echo '### Weekly rankings'
             echo '```'
-            grep -hE '^(WEEKLY_OK|WEEKLY_NOOP|WEEKLY_WARNING|WEEKLY_FAILURE|INGEST_FAILURE|OVERRIDE_FAILURE|CATCHUP_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
+            grep -hE '^(WEEKLY_OK|WEEKLY_NOOP|WEEKLY_WARNING|TOURNAMENT_WARNING|WEEKLY_FAILURE|INGEST_FAILURE|OVERRIDE_FAILURE|CATCHUP_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
             echo "published=${PUBLISHED:-unknown} deploy_hook=${HOOK_OUTCOME:-skipped}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          if grep -q '^WEEKLY_WARNING' output.log 2>/dev/null; then
-            grep -h '^WEEKLY_WARNING' output.log | sed 's/^/::warning::/'
+          # TOURNAMENT_WARNING: the tournament projection was not published; the run and the
+          # site rebuild are not affected (republish it with Backfill Ratings, publish_only).
+          if grep -qE '^(WEEKLY_WARNING|TOURNAMENT_WARNING)' output.log 2>/dev/null; then
+            grep -hE '^(WEEKLY_WARNING|TOURNAMENT_WARNING)' output.log | sed 's/^/::warning::/'
           fi

@@ -194,7 +194,12 @@ uv run pytest -q   # tests
   model result. Keys live under one prefix (`cbb/`, or `cbb-staging/` for `--publish-staging`);
   `artifacts.r2` never lists, reads or writes outside it (football's `rankings/...` and
   `schedule/...` share the bucket). `latest.json` files follow the true latest week; the index is
-  rebuilt by listing. Publishing errors raise `PublishError`; nothing is swallowed. The JSON shapes
+  rebuilt by listing. Rankings publishing errors raise `PublishError`; nothing is swallowed. The one exception, by the
+  owner's decision, is the tournament projection (`artifacts.tournament`, keys under
+  `<prefix>tournament/`): it publishes after the rankings and a failure only prints
+  `TOURNAMENT_WARNING`, so the run still ends `WEEKLY_OK`. Its rules and the hand-maintained
+  `artifacts/tournament_ineligible.json` are documented in the README; `--publish-only` republishes
+  from stored ratings without ingesting or rating. The JSON shapes
   are a contract with the site (README, "R2 keys"; the consumer is personal-site's
   `scripts/fetch-rankings-data.mjs`): do not change them.
 - Ratings-only mode (`--weeks A-B` / `--all-weeks`, `--no-ingest`, `--dry-run`) is the only way to

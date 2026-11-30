@@ -1,0 +1,72 @@
+artifact: plan
+feature: "tournament-projection"
+mode: "bounded-feature"
+status: approved
+owner_skill: work
+based_on: "docs/tournament-projection/requirements.yaml"
+
+approach:
+  summary: "Rules live in the pipeline (as football's playoffs do); the site only renders. Two PRs, one per repo, joined by the payload contract below."
+  key_decisions:
+    - "Per-week artifact so the tab follows the week selector; index rebuilt by listing, as rankings."
+    - "Owner (2026-11-30): rankings publish first; a tournament build or publish failure does NOT fail the run. It prints a TOURNAMENT_WARNING line, the run still ends WEEKLY_OK and the deploy hook still fires."
+    - "Seasons are opted in by a rules table (2027: field 76, 32 AQ, 44 at-large, 12+12 Opening Round); a season without rules publishes nothing."
+    - "Ineligible list is a JSON file keyed by season with team name and reason; a name that matches no team that season fails the build of the artifact loudly."
+    - "Site tournament data is optional in the fetch (like playoffs): no data, no tab."
+
+contracts:
+  schemas:
+    - name: "cbb/tournament/{season}/week-WW.json"
+      shape: |
+        season, week, generated_at_utc,
+        format: {field, automatic, at_large, opening_round},
+        seed_lines: [{seed, slots: [{kind: "direct"|"opening_round", teams: [T]}]}],
+        last_four_in: [T], first_four_out: [T],
+        conference_bids: [{conference, bids}],
+        ineligible: [{team, conference, reason}]
+        T = {team, conference, logo, record, rank, bid: "automatic"|"at_large"|null}
+    - name: "cbb/tournament/index.json"
+      shape: "same shape as the rankings index: generated_at_utc, latest_season, latest_week, seasons[{season, weeks}]"
+
+branching:
+  strategy: "single-branch per repo"
+  branch_name: "claude/sleepy-tesla-rnjsvt"
+
+execution_batches:
+  - id: "B1"
+    goal: "Pipeline artifact"
+    tasks:
+      - id: "T1"
+        title: "Tournament field builder and publisher"
+        assigned_domain: "data-engineer"
+        owned_scope: ["artifacts/tournament.py", "artifacts/tournament_ineligible.json", "artifacts/r2.py", "main.py", "tests/", "README.md", ".github/workflows/"]
+        forbidden_scope: ["model/", "ingest/", "database/migrations/"]
+        parallelizable: true
+        expected_validation: ["pytest green", "real week-3 ratings produce the expected field", "dry-run lists both key sets"]
+  - id: "B2"
+    goal: "Site tab"
+    tasks:
+      - id: "T2"
+        title: "Tournament view on the basketball page"
+        assigned_domain: "frontend-engineer"
+        owned_scope: ["scripts/", "src/components/", "src/lib/", "DESIGN.md", "README.md"]
+        forbidden_scope: ["football behavior and data", "travel pages"]
+        parallelizable: true
+        expected_validation: ["astro check", "build with and without tournament data", "server/client parity dump", "screenshots desktop and phone, light and dark"]
+
+ordering_notes:
+  - "T1 and T2 run in parallel against the contract; T2 uses a fixture until T1's artifact exists."
+  - "Launch (owner-approved): publish-only backfill of 2026-27 weeks to production, then a site rebuild."
+
+risks:
+  - "Shared week select: the active view must own the options and the change listener."
+  - "Tournament publish fails after rankings succeeded: rerun with the publish-only mode."
+  - "APR ban list may be incomplete; the file is easy to amend."
+
+review:
+  status: draft
+  loop_count: 0
+
+checkpoint:
+  required_before_execution: true
+  status: approved
