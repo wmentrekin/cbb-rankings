@@ -4,6 +4,10 @@ name: Backfill Games
 # DRY RUN BY DEFAULT: the dry run still fetches from the CBBD API and spends API calls
 # (a full season is 4, a week 1; the monthly quota is shared with football) but writes nothing.
 # `apply` writes, then re-applies ingest/game_result_overrides.json.
+#
+# league: men (default) is the above. women backfills the wbb_ tables from ESPN's scoreboard feed
+# instead: one request per calendar day (a full season is about 130-150 paced requests, a week
+# about 17), no API key and no shared quota; CBBD_API_KEY is not used by it.
 
 on:
   workflow_dispatch:
@@ -28,6 +32,14 @@ on:
         description: 'Accept up to N stored games missing from a full-season fetch (neutralizes them); blank = default allowance. Only for a verified, legitimate removal'
         required: false
         type: string
+      league:
+        description: "League: men (CollegeBasketballData, cbb/) or women (ESPN, the wbb_ tables, wbb/)"
+        required: true
+        default: 'men'
+        type: choice
+        options:
+          - men
+          - women
 
 permissions:
   contents: read
@@ -65,6 +77,7 @@ jobs:
           APPLY: ${{ inputs.apply }}
           MAX_ROWS_WRITTEN: ${{ inputs.max_rows_written }}
           ALLOW_ABSENT: ${{ inputs.allow_absent }}
+          LEAGUE: ${{ inputs.league }}
         run: |
           set -o pipefail
           args=(--season "$SEASON")
@@ -72,6 +85,7 @@ jobs:
           [ -n "$MAX_ROWS_WRITTEN" ] && args+=(--max-rows-written "$MAX_ROWS_WRITTEN")
           [ -n "$ALLOW_ABSENT" ] && args+=(--allow-absent "$ALLOW_ABSENT")
           [ "$APPLY" = "true" ] && args+=(--apply)
+          [ -n "$LEAGUE" ] && args+=(--league "$LEAGUE")
           # Failures are not masked: the script's exit code (non-zero on a fetch failure, an INGEST_FAILURE, an OVERRIDE_FAILURE
           # or a refused apply) fails the job. tee keeps the summary in the job log either way.
           uv run --frozen python scripts/backfill_games.py "${args[@]}" 2>&1 | tee output.log

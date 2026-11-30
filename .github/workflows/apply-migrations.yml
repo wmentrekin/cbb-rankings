@@ -2,6 +2,9 @@ name: Apply D1 Migrations
 
 # Manual only. Applies any new files in database/migrations/ to the remote D1 database through
 # wrangler, which records them in the d1_migrations table. Applied migrations are never re-run.
+# Every file in the directory is covered: 0001/0002 (men's tables) and 0003 (the women's wbb_
+# tables, same database). Run it once after merging a new migration, before the first job that
+# needs the new tables.
 
 on:
   workflow_dispatch:

@@ -6,6 +6,10 @@ name: Test Week Run
 #
 # What staging does NOT protect: the ingest still writes `games` and `teams` for real (idempotent
 # upserts of source data; the overrides are re-applied right after) and spends 4 API calls.
+#
+# league: men (default) is the above. women rehearses the women's week: wbb_ratings_staging, the
+# wbb-staging/ prefix when published, and an ESPN fetch (the week's days since the last ingest, or
+# the whole season when it was never ingested) instead of the 4 CBBD calls.
 
 on:
   workflow_dispatch:
@@ -26,6 +30,14 @@ on:
         description: 'Rate weeks 1-9 even if the prior season is not stored'
         type: boolean
         default: false
+      league:
+        description: "League: men (CollegeBasketballData, cbb/) or women (ESPN, the wbb_ tables, wbb/)"
+        required: true
+        default: 'men'
+        type: choice
+        options:
+          - men
+          - women
 
 permissions:
   contents: read
@@ -63,11 +75,13 @@ jobs:
           WEEK: ${{ inputs.week }}
           PUBLISH_STAGING: ${{ inputs.publish_staging }}
           ALLOW_MISSING_PRIOR: ${{ inputs.allow_missing_prior }}
+          LEAGUE: ${{ inputs.league }}
         run: |
           set -o pipefail
           args=(--staging --season "$SEASON" --week "$WEEK")
           [ "$PUBLISH_STAGING" = "true" ] && args+=(--publish-staging)
           [ "$ALLOW_MISSING_PRIOR" = "true" ] && args+=(--allow-missing-prior)
+          [ -n "$LEAGUE" ] && args+=(--league "$LEAGUE")
           uv run --frozen python main.py "${args[@]}" 2>&1 | tee output.log
       - name: Summary
         if: always()

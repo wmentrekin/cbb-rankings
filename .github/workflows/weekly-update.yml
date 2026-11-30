@@ -20,6 +20,16 @@ name: Weekly Rankings
 # CATCHUP_FAILURE, MODEL_FAILURE, WRITE_FAILURE, PUBLISH_FAILURE, WEEKLY_FAILURE). A failed run never rebuilds the
 # site. WEEKLY_WARNING (a season missing from ingest/seasons.json in September or October) does not fail the
 # run; it is repeated as a job annotation and in the summary.
+#
+# Two leagues, two jobs, one after the other. `weekly` is the men's run, exactly as it was. The
+# women's run (`weekly-women`: main.py --league women; ESPN, the wbb_ tables, the wbb/ prefix; no
+# CBBD key) starts when the men's job has finished, WHATEVER its result (`needs` + `!cancelled()`),
+# so a women's failure can never block, delay or cancel the men's run, and a men's failure does not
+# stop the women's. They run in sequence, not in parallel, so there is still only one D1 writer at a
+# time. Neither job has a concurrency group of its own: the workflow-level group below covers the
+# whole run, and a job-level group would let one job's queueing replace the other (only one run may
+# wait in a group). Each job calls the deploy hook after its own WEEKLY_OK, so the site is rebuilt
+# when either league published (twice on a Monday when both did; a rebuild is idempotent).
 
 on:
   schedule:
@@ -111,6 +121,85 @@ jobs:
         run: |
           {
             echo '### Weekly rankings'
+            echo '```'
+            grep -hE '^(WEEKLY_OK|WEEKLY_NOOP|WEEKLY_WARNING|TOURNAMENT_WARNING|WEEKLY_FAILURE|INGEST_FAILURE|OVERRIDE_FAILURE|CATCHUP_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
+            echo "published=${PUBLISHED:-unknown} deploy_hook=${HOOK_OUTCOME:-skipped}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # TOURNAMENT_WARNING: the tournament projection was not published; the run and the
+          # site rebuild are not affected (republish it with Backfill Ratings, publish_only).
+          if grep -qE '^(WEEKLY_WARNING|TOURNAMENT_WARNING)' output.log 2>/dev/null; then
+            grep -hE '^(WEEKLY_WARNING|TOURNAMENT_WARNING)' output.log | sed 's/^/::warning::/'
+          fi
+
+  weekly-women:
+    # After the men's job, whether it succeeded or failed; never in parallel with it.
+    needs: weekly
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Run weekly update (women)
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          # Inputs reach the shell as environment variables, never interpolated into the script.
+          SEASON: ${{ inputs.season }}
+          WEEK: ${{ inputs.week }}
+        run: |
+          set -o pipefail
+          args=()
+          [ -n "$SEASON" ] && args+=(--season "$SEASON")
+          [ -n "$WEEK" ] && args+=(--week "$WEEK")
+          # The script's exit code fails the job; tee keeps the output for the later steps.
+          uv run --frozen python main.py --league women "${args[@]}" 2>&1 | tee output.log
+      - name: Detect a publish
+        id: published
+        run: |
+          # WEEKLY_OK (the women's lines end in ` league=women`) is printed only after the
+          # artifacts were uploaded; a no-op Monday prints WEEKLY_NOOP instead.
+          if grep -q '^WEEKLY_OK ' output.log; then
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'published=false' >> "$GITHUB_OUTPUT"
+            echo 'Nothing was published; the site is not rebuilt.'
+          fi
+      - name: Trigger personal-site rebuild
+        id: hook
+        if: steps.published.outputs.published == 'true'
+        env:
+          DEPLOY_HOOK_URL: ${{ secrets.PERSONAL_SITE_DEPLOY_HOOK_URL }}
+        run: |
+          # The URL is a secret: never echo it (no shell tracing, curl output is discarded).
+          if [ -z "$DEPLOY_HOOK_URL" ]; then
+            echo '::error::PERSONAL_SITE_DEPLOY_HOOK_URL is not set. The ratings and artifacts ARE published; only the site rebuild did not run.'
+            exit 1
+          fi
+          if ! curl --fail --silent --show-error --output /dev/null -X POST "$DEPLOY_HOOK_URL"; then
+            echo '::error::The deploy hook failed. The ratings and artifacts ARE published; only the site rebuild did not run. Re-run the hook or this workflow (a rerun is idempotent).'
+            exit 1
+          fi
+          echo 'Deploy hook triggered.'
+      - name: Summary
+        if: always()
+        env:
+          PUBLISHED: ${{ steps.published.outputs.published }}
+          HOOK_OUTCOME: ${{ steps.hook.outcome }}
+        run: |
+          {
+            echo '### Weekly rankings (women)'
             echo '```'
             grep -hE '^(WEEKLY_OK|WEEKLY_NOOP|WEEKLY_WARNING|TOURNAMENT_WARNING|WEEKLY_FAILURE|INGEST_FAILURE|OVERRIDE_FAILURE|CATCHUP_FAILURE|PRIOR_FAILURE|MODEL_FAILURE|WRITE_FAILURE|PUBLISH_FAILURE)' output.log 2>/dev/null || echo 'no marker line (see the job log)'
             echo "published=${PUBLISHED:-unknown} deploy_hook=${HOOK_OUTCOME:-skipped}"

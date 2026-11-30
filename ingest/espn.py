@@ -86,6 +86,9 @@ SEASON_TYPE_MAP = {1: "preseason", 2: "regular", 3: "postseason"}
 POSTSEASON_TOURNAMENTS = (("NCAA", "NCAA"), ("WBIT", "WBIT"), ("Women's NIT", "NIT"), ("WNIT", "NIT"))
 
 
+_TEAM_WARNING = "teams:"  # prefix of the warnings fetch_teams records
+
+
 class EspnSchemaError(EspnError):
     """A response does not have the shape this adapter depends on. Nothing is ingested."""
 
@@ -291,6 +294,7 @@ class EspnSource:
         self.placeholder_events = 0
         self._days: dict[date, tuple[int, list[date], list[dict]]] = {}
         self._conferences: dict[int, str] | None = None
+        self._listed: tuple[int, dict[int, dict]] | None = None
         self._season_events: dict[int, list[dict]] = {}
 
     # -- what ingest.run reads from any source client -----------------------------------------
@@ -349,12 +353,14 @@ class EspnSource:
     def _map(self, events: list[dict]) -> list[dict]:
         conferences = self.conferences()
         rows = []
+        placeholders = 0
         for event in events:
             row = map_event(event, conferences)
             if row is None:
-                self.placeholder_events += 1
+                placeholders += 1
             else:
                 rows.append(row)
+        self.placeholder_events = placeholders  # of the latest fetch, not a running total
         return rows
 
     def _season(self, season: int) -> list[dict]:
@@ -380,8 +386,11 @@ class EspnSource:
         """The season's Division I teams in the men's source's shape (see the module docstring
         for how the set and the conferences are decided). Needs the season's events, so it costs
         the full-season day requests unless they were already fetched by this instance."""
-        list_year, listed = listed_teams(self.client.get(TEAMS_PATH, {"groups": D1_GROUP, "limit": TEAMS_LIMIT}))
+        if self._listed is None:
+            self._listed = listed_teams(self.client.get(TEAMS_PATH, {"groups": D1_GROUP, "limit": TEAMS_LIMIT}))
+        list_year, listed = self._listed
         conferences = self.conferences()
+        self.warnings = [w for w in self.warnings if not w.startswith(_TEAM_WARNING)]  # a second pass must not repeat them
         seen: dict[int, dict] = {}
         by_team: dict[int, Counter] = defaultdict(Counter)
         for event in self._season(season):
@@ -397,13 +406,13 @@ class EspnSource:
             d1 = set(listed)
             if extra := sorted(in_conference - d1):
                 self.warnings.append(
-                    f"season {season}: {len(extra)} team(s) have a conference in the games but are not in ESPN's Division I "
+                    f"{_TEAM_WARNING} season {season}: {len(extra)} team(s) have a conference in the games but are not in ESPN's Division I "
                     f"team list, so they are treated as non-D-I: {[(i, seen[i].get('location')) for i in extra[:10]]}"
                 )
         else:
             d1 = in_conference
             self.warnings.append(
-                f"ESPN's team list is for season {list_year}, not {season}: season {season}'s Division I set is the "
+                f"{_TEAM_WARNING} ESPN's team list is for season {list_year}, not {season}: season {season}'s Division I set is the "
                 f"{len(d1)} teams that have a conference in its games"
             )
         rows = []
