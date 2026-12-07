@@ -158,7 +158,7 @@ manual "Backfill Games" workflow (inputs `season`, `week`, `apply`, `max_rows_wr
 
 ## Weekly run and publishing
 
-`main.py` is the entry point of the Monday job (workflow `weekly-update.yml`, cron `17 10 * * 1`
+`main.py` is the entry point of the Monday job (workflow `weekly-update.yml`, cron `23 10 * * 1`
 plus a manual dispatch with optional `season` and `week`):
 
 ```
@@ -497,7 +497,7 @@ Add `database/migrations/NNNN_description.sql`, then run the "Apply D1 Migration
 - `tests.yml` - pytest on every push and pull request
 - `apply-migrations.yml` - manual D1 migration apply
 - `backfill-games.yml` - manual ingest-only backfill, dry run unless `apply` is ticked
-- `weekly-update.yml` - Monday 10:17 UTC (and manual): the men's weekly run and its deploy hook, then
+- `weekly-update.yml` - Monday 10:23 UTC (and manual): the men's weekly run and its deploy hook, then
   the women's (a separate job that starts when the men's has finished, whatever its result)
 - `test-week-run.yml` - manual `main.py --staging` rehearsal of one week
 - `backfill-ratings.yml` - manual ratings-only backfill from stored games, dry run unless `apply` is ticked;
@@ -508,7 +508,7 @@ Operator note on concurrency: `weekly-update.yml`, `backfill-games.yml`, `backfi
 D1 writers never overlap and a running job is never cancelled halfway. GitHub keeps only ONE waiting run
 per group and a newer waiting run replaces (cancels) an older waiting one. A Monday run queued behind a
 long manual backfill can therefore be dropped if another of these workflows is dispatched meanwhile.
-Do not dispatch any of them while the Monday run (10:17 UTC) is queued or about to start; each manual
+Do not dispatch any of them while the Monday run (10:23 UTC) is queued or about to start; each manual
 workflow prints a reminder when it starts. If a Monday run shows as cancelled, rerun it; the missed week
 is also caught up automatically by the next run. There is no simple, correct way to exempt the
 scheduled run from this (separate groups would let two writers overlap), so it is documented, not

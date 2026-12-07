@@ -1,6 +1,6 @@
 name: Weekly Rankings
 
-# Every Monday 10:17 UTC (05:00-06:00 US/Eastern, after the weekend's games are final): ingest the
+# Every Monday 10:23 UTC (05:00-06:00 US/Eastern, after the weekend's games are final): ingest the
 # season, apply overrides, rate the week that ended yesterday, write `ratings`, publish the JSON to
 # R2 under cbb/, then trigger the personal-site rebuild. See main.py.
 #
@@ -38,7 +38,7 @@ name: Weekly Rankings
 on:
   schedule:
     # Not on the hour: GitHub sheds scheduled runs at :00, and the first scheduled run (2026-11-30) never started.
-    - cron: '17 10 * * 1'
+    - cron: '23 10 * * 1'
   workflow_dispatch:
     inputs:
       season:
