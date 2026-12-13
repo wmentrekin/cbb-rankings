@@ -1,10 +1,19 @@
 name: Weekly Rankings
 
-# Every Monday 10:23 UTC (05:00-06:00 US/Eastern, after the weekend's games are final): ingest the
-# season, apply overrides, rate the week that ended yesterday, write `ratings`, publish the JSON to
-# R2 under cbb/, then trigger the personal-site rebuild. See main.py.
+# Every Monday (after the weekend's games are final): ingest the season, apply overrides, rate the
+# week that ended yesterday, write `ratings`, publish the JSON to R2 under cbb/, then trigger the
+# personal-site rebuild. See main.py.
 #
-# The cron fires all year. Out-of-season Mondays are no-ops: main.py prints `WEEKLY_NOOP: ...`,
+# WHO STARTS IT: a Cloudflare Worker (personal-site/scheduler) dispatches this workflow
+# (workflow_dispatch, no inputs) on Mondays at 11:23 UTC. The cron below is only a LATE FALLBACK
+# (Mondays 15:23 UTC): its `gate` job looks for a successful workflow_dispatch run of this workflow
+# created since this Monday 11:23 UTC and, when there is one, skips everything else. When there is
+# none (or the GitHub API call fails: fail open), it runs the real jobs, prints a warning, and the
+# final `worker-missed` job fails on purpose so GitHub emails the owner that the Worker missed.
+# Manual dispatches are never gated. THE FILE NAME `weekly-update.yml` IS USED BY THE WORKER (and
+# by the gate's own query): renaming this file breaks the Worker.
+#
+# The schedule fires all year. Out-of-season Mondays are no-ops: main.py prints `WEEKLY_NOOP: ...`,
 # exits 0, spends no API call, and the deploy hook is NOT called.
 #
 # Shared concurrency group (see below): the scheduled run must never overlap a manual D1 writer, but
@@ -26,8 +35,8 @@ name: Weekly Rankings
 # CBBD key) starts when the men's job has finished, WHATEVER its result (`needs` + `!cancelled()`),
 # so a women's failure can never block, delay or cancel the men's run, and a men's failure does not
 # stop the women's. They run in sequence, not in parallel, so there is still only one D1 writer at a
-# time. Neither job has a concurrency group of its own: the workflow-level group below covers the
-# whole run, and a job-level group would let one job's queueing replace the other (only one run may
+# time. No job has a concurrency group of its own: the workflow-level group below covers the
+# whole run (so a fallback run that the gate skips still holds the group for a few seconds), and a job-level group would let one job's queueing replace the other (only one run may
 # wait in a group). Each job calls the deploy hook after its own WEEKLY_OK, so the site is rebuilt
 # when either league published (twice on a Monday when both did; a rebuild is idempotent).
 # The women's ingest is a window of days (ESPN serves one day per request), except every fourth week,
@@ -37,8 +46,10 @@ name: Weekly Rankings
 
 on:
   schedule:
-    # Not on the hour: GitHub sheds scheduled runs at :00, and the first scheduled run (2026-11-30) never started.
-    - cron: '23 10 * * 1'
+    # Fallback only (see the header): Mondays 15:23 UTC, four hours after the Worker's 11:23 start, and
+    # gated. Not on the hour: GitHub sheds scheduled runs at :00, and the first scheduled run
+    # (2026-11-30) never started.
+    - cron: '23 15 * * 1'
   workflow_dispatch:
     inputs:
       season:
@@ -60,7 +71,79 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  gate:
+    # Decides whether this run does the real work (see the header). Never fails: any doubt runs it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      worker_missed: ${{ steps.decide.outputs.worker_missed }}
+      slot: ${{ steps.decide.outputs.slot }}
+    steps:
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_FILE: weekly-update.yml
+          SLOT_WEEKDAY: '1'  # date +%u numbering: Monday
+        run: |
+          # Tests run this script with a fake `gh` first on PATH and NOW_OVERRIDE (a GNU date string)
+          # in place of the clock.
+          slot_for() {
+            # The most recent weekday $1 (date +%u: 1 = Monday ... 7 = Sunday) at 11:23 UTC at or
+            # before epoch second $2, as 2026-12-14T11:23:00Z. Up to 7 days back: on that weekday
+            # before 11:23 the slot is a week earlier.
+            local back day at
+            for back in 0 1 2 3 4 5 6 7; do
+              day=$(date -u -d "@$(( $2 - back * 86400 ))" +%F)
+              at=$(date -u -d "${day}T11:23:00Z" +%s)
+              if [ "$(date -u -d "$day" +%u)" = "$1" ] && [ "$at" -le "$2" ]; then
+                date -u -d "@$at" +%Y-%m-%dT%H:%M:%SZ
+                return 0
+              fi
+            done
+            return 1
+          }
+          decide() {
+            echo "run=$1" >> "$GITHUB_OUTPUT"
+            echo "worker_missed=$2" >> "$GITHUB_OUTPUT"
+          }
+
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "Event '$EVENT_NAME' is not gated: running."
+            decide true false
+            exit 0
+          fi
+          SLOT=$(slot_for "$SLOT_WEEKDAY" "$(date -u -d "${NOW_OVERRIDE:-now}" +%s)") || SLOT=''
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
+          if [ -z "$SLOT" ]; then
+            echo "::warning::Could not compute the Worker's slot (fail open): this fallback runs, then fails on purpose (worker-missed)."
+            decide true true
+            exit 0
+          fi
+          echo "Fallback run: looking for a successful workflow_dispatch run of $WORKFLOW_FILE created at or after $SLOT."
+          # A Worker run of this week counts only once it succeeded; last week's runs and skipped
+          # schedule runs never count. Any API error fails open (runs).
+          if COUNT=$(gh api "repos/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&status=success&created=%3E%3D${SLOT}&per_page=1" --jq '.total_count') \
+              && [[ "$COUNT" =~ ^[0-9]+$ ]]; then
+            if [ "$COUNT" -gt 0 ]; then
+              echo "The Worker's run since $SLOT succeeded: this fallback skips itself."
+              decide false false
+              exit 0
+            fi
+            echo "::warning::No Worker run found since $SLOT: this fallback runs, then fails on purpose (worker-missed)."
+          else
+            echo "::warning::Could not list the runs of $WORKFLOW_FILE (fail open): this fallback runs, then fails on purpose (worker-missed)."
+          fi
+          decide true true
+
   weekly:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -138,9 +221,10 @@ jobs:
           fi
 
   weekly-women:
-    # After the men's job, whether it succeeded or failed; never in parallel with it.
-    needs: weekly
-    if: ${{ !cancelled() }}
+    # After the men's job, whether it succeeded or failed; never in parallel with it. Skipped with
+    # it when the gate skips a fallback run.
+    needs: [gate, weekly]
+    if: ${{ !cancelled() && needs.gate.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -217,3 +301,18 @@ jobs:
           if grep -qE '^(WEEKLY_WARNING|STALE_GAMES_WARNING|TOURNAMENT_WARNING)' output.log 2>/dev/null; then
             grep -hE '^(WEEKLY_WARNING|STALE_GAMES_WARNING|TOURNAMENT_WARNING)' output.log | sed 's/^/::warning::/'
           fi
+
+  worker-missed:
+    # Fails ON PURPOSE when a fallback run had to do the work (the Worker did not start a successful
+    # run since its slot), so GitHub emails the owner. The real jobs above have already run.
+    needs: [gate, weekly, weekly-women]
+    if: ${{ always() && needs.gate.outputs.worker_missed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report the missed Worker run
+        env:
+          SLOT: ${{ needs.gate.outputs.slot }}
+        run: |
+          echo "::error::The Cloudflare Worker (personal-site/scheduler) did not start a successful run of weekly-update.yml since ${SLOT:-its slot}; this fallback run did the work instead. Check the Worker's logs and its GitHub token."
+          exit 1

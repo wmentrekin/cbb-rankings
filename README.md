@@ -158,8 +158,10 @@ manual "Backfill Games" workflow (inputs `season`, `week`, `apply`, `max_rows_wr
 
 ## Weekly run and publishing
 
-`main.py` is the entry point of the Monday job (workflow `weekly-update.yml`, cron `23 10 * * 1`
-plus a manual dispatch with optional `season` and `week`):
+`main.py` is the entry point of the Monday job (workflow `weekly-update.yml`: started Mondays 11:23 UTC
+by the Cloudflare Worker in personal-site/scheduler via workflow_dispatch, with a gated fallback cron
+`23 15 * * 1` that skips itself when the Worker's run succeeded; plus a manual dispatch with optional
+`season` and `week`):
 
 ```
 uv run python main.py                                   # today's season: the week that ended yesterday, after catching up missed weeks
@@ -497,18 +499,28 @@ Add `database/migrations/NNNN_description.sql`, then run the "Apply D1 Migration
 - `tests.yml` - pytest on every push and pull request
 - `apply-migrations.yml` - manual D1 migration apply
 - `backfill-games.yml` - manual ingest-only backfill, dry run unless `apply` is ticked
-- `weekly-update.yml` - Monday 10:23 UTC (and manual): the men's weekly run and its deploy hook, then
-  the women's (a separate job that starts when the men's has finished, whatever its result)
+- `weekly-update.yml` - Mondays (and manual): the men's weekly run and its deploy hook, then
+  the women's (a separate job that starts when the men's has finished, whatever its result). The
+  personal-site scheduler Worker dispatches it at 11:23 UTC; the cron (15:23 UTC) is a fallback whose
+  `gate` job skips the run when a successful Worker (workflow_dispatch) run exists since that Monday
+  11:23 UTC, and otherwise runs it and then fails a final `worker-missed` job on purpose so GitHub
+  emails the owner. The Worker uses the file name: do not rename it.
+- `d1-backup.yml` - Wednesdays (and manual): `scripts/backup_d1.py` exports D1 as SQL to the shared R2
+  bucket at `backups/cbb-d1/<YYYY-MM-DD>.sql` and keeps the newest 26 (football backs up to
+  `backups/d1/`; only `backups/cbb-d1/` is ever pruned). Dispatched by the Worker at 11:23 UTC, with
+  the same gated fallback at 19:23 UTC. An export blocks every other D1 query, so it shares the
+  `weekly-rankings` group and queues behind a pipeline run.
 - `test-week-run.yml` - manual `main.py --staging` rehearsal of one week
 - `backfill-ratings.yml` - manual ratings-only backfill from stored games, dry run unless `apply` is ticked;
   `publish_only` republishes artifacts (all, or the tournament projection only) from stored ratings
 
-Operator note on concurrency: `weekly-update.yml`, `backfill-games.yml`, `backfill-ratings.yml` and
-`test-week-run.yml` share the concurrency group `weekly-rankings` (`cancel-in-progress: false`), so two
+Operator note on concurrency: `weekly-update.yml`, `backfill-games.yml`, `backfill-ratings.yml`,
+`test-week-run.yml` and `d1-backup.yml` share the concurrency group `weekly-rankings` (`cancel-in-progress: false`), so two
 D1 writers never overlap and a running job is never cancelled halfway. GitHub keeps only ONE waiting run
 per group and a newer waiting run replaces (cancels) an older waiting one. A Monday run queued behind a
 long manual backfill can therefore be dropped if another of these workflows is dispatched meanwhile.
-Do not dispatch any of them while the Monday run (10:23 UTC) is queued or about to start; each manual
+Do not dispatch any of them while the Monday run (Worker 11:23 UTC, fallback 15:23 UTC) or the
+Wednesday backup (11:23 UTC, fallback 19:23 UTC) is queued or about to start; each manual
 workflow prints a reminder when it starts. If a Monday run shows as cancelled, rerun it; the missed week
 is also caught up automatically by the next run. There is no simple, correct way to exempt the
 scheduled run from this (separate groups would let two writers overlap), so it is documented, not
