@@ -177,6 +177,14 @@ uv run pytest -q   # tests
   (6.0, half the measured 2025-26 median margin of 12); `tests/test_league_config.py` pins it.
 - Workflows: `weekly-update.yml` runs men's first and women's after it (`needs` + `!cancelled()`),
   never in parallel and with no job-level concurrency group. The women's job must not get the CBBD key.
+- Scheduling: a Cloudflare Worker in `personal-site/scheduler` starts `weekly-update.yml` (Mondays)
+  and `d1-backup.yml` (Wednesdays) by workflow_dispatch at 11:23 UTC; renaming either file breaks it.
+  Their crons (Mon 15:23, Wed 19:23 UTC) are late fallbacks: a `gate` job skips the run when a
+  dispatched run already succeeded since that day's 11:23 slot, and when the fallback has to do the
+  work a final `worker-missed` job fails on purpose so GitHub emails the owner.
+- Backups: `d1-backup.yml` exports D1 to R2 at `backups/cbb-d1/<date>.sql` (the bucket is shared with
+  football, so never prune outside that prefix) and keeps the newest 26. It shares the
+  `weekly-rankings` group, so an export never overlaps a D1 writer.
 - Tests: `tests/espn_fakes.py` (`FakeEspn`, trimmed real ESPN responses). Never call ESPN or CBBD
   from a test.
 
@@ -325,8 +333,8 @@ rerun of an unchanged season estimates 1 row (the season's `last_ingested_at`).
 `CBBD_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_D1_DATABASE_ID`, `CLOUDFLARE_API_TOKEN`
 (non-secret settings: `CBB_STORE`, `CBB_LOCAL_DB`, `CBBD_QUOTA_FLOOR`, `INGEST_MAX_DROPPED`, `INGEST_MAX_ABSENT`,
 `ESPN_MAX_REQUESTS`; the women's source needs no secret);
-`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` (the weekly run and the
-ratings backfill), `PERSONAL_SITE_DEPLOY_HOOK_URL` (only the weekly workflow's hook step reads it).
+`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` (the weekly run, the
+ratings backfill and the D1 backup), `PERSONAL_SITE_DEPLOY_HOOK_URL` (only the weekly workflow's hook step reads it).
 Never log or commit values. In cloud agent sessions the token
 variable may hold the placeholder `proxy-injected`; a proxy supplies the real credential.
 

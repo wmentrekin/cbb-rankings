@@ -1,4 +1,7 @@
-"""Contract tests for the weekly, staging and ratings-backfill workflows (text and parsed YAML)."""
+"""Contract tests for the weekly, staging, ratings-backfill and D1-backup workflows (text and parsed
+YAML), and the fallback gate's shell logic (run with a fake `gh` and NOW_OVERRIDE)."""
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -8,6 +11,12 @@ WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 D1_SECRETS = ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_D1_DATABASE_ID", "CLOUDFLARE_API_TOKEN")
 R2_SECRETS = ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME")
 NEW = ("weekly-update.yml", "test-week-run.yml", "backfill-ratings.yml")
+# The job that does the work, by name: the gated workflows' first job is `gate`.
+MAIN_JOB = {"weekly-update.yml": "weekly", "test-week-run.yml": "test_run", "backfill-ratings.yml": "backfill",
+            "d1-backup.yml": "backup"}
+# (script the main step runs, the log it tees to)
+MAIN_SCRIPT = {"d1-backup.yml": ("scripts/backup_d1.py", "backup.log")}
+GATED = {"weekly-update.yml": ("1", "weekly"), "d1-backup.yml": ("3", "backup")}  # date +%u weekday, main job
 
 
 def load(name):
@@ -17,18 +26,30 @@ def load(name):
     return text, doc
 
 
+def main_job(doc):
+    for name in MAIN_JOB.values():
+        if name in doc["jobs"]:
+            return doc["jobs"][name]
+    raise KeyError(f"no main job among {list(doc['jobs'])}")
+
+
 def steps(doc):
-    return next(iter(doc["jobs"].values()))["steps"]
+    return main_job(doc)["steps"]
 
 
 def step(doc, name):
     return next(s for s in steps(doc) if s.get("name") == name)
 
 
-@pytest.mark.parametrize("name", NEW)
+def test_the_main_job_names_are_the_ones_the_workflows_use():
+    for name, job in MAIN_JOB.items():
+        assert job in load(name)[1]["jobs"], name
+
+
+@pytest.mark.parametrize("name", NEW + ("d1-backup.yml",))
 def test_common_hardening(name):
     text, doc = load(name)
-    job = next(iter(doc["jobs"].values()))
+    job = doc["jobs"][MAIN_JOB[name]]
     assert doc["permissions"] == {"contents": "read"}
     assert doc["concurrency"] == {"group": "weekly-rankings", "cancel-in-progress": False}
     assert job["timeout-minutes"] == 30 and job["runs-on"] == "ubuntu-latest"
@@ -41,10 +62,15 @@ def test_common_hardening(name):
         assert "${{" not in run, f"expression interpolated inside run: in step {s.get('name')}"  # inputs and secrets go through env
         assert "uv run python" not in run and "uv sync\n" not in run
         assert "set -x" not in run
-    main_step = next(s for s in job["steps"] if "main.py" in s.get("run", ""))
-    assert "set -o pipefail" in main_step["run"] and "| tee output.log" in main_step["run"]
-    assert "uv run --frozen python main.py" in main_step["run"]
+    script, log = MAIN_SCRIPT.get(name, ("main.py", "output.log"))
+    main_step = next(s for s in job["steps"] if script in s.get("run", ""))
+    assert "set -o pipefail" in main_step["run"] and f"| tee {log}" in main_step["run"]
+    assert f"uv run --frozen python {script}" in main_step["run"]
     assert "inputs." not in "".join(s.get("run", "") for s in job["steps"])
+    for other in doc["jobs"].values():  # the gate and worker-missed jobs too
+        assert other.get("timeout-minutes") and other["runs-on"] == "ubuntu-latest"
+        for s in other["steps"]:
+            assert "${{" not in s.get("run", "") and "set -x" not in s.get("run", "")
 
 
 @pytest.mark.parametrize("name", NEW)
@@ -58,7 +84,7 @@ def test_the_last_step_always_writes_the_markers_to_the_job_summary(name):
 
 def test_weekly_triggers_inputs_and_secrets():
     text, doc = load("weekly-update.yml")
-    assert doc["on"]["schedule"] == [{"cron": "23 10 * * 1"}]  # Monday 10:23 UTC
+    assert doc["on"]["schedule"] == [{"cron": "23 15 * * 1"}]  # gated fallback, Monday 15:23 UTC (the Worker starts it at 11:23)
     assert set(doc["on"]["workflow_dispatch"]["inputs"]) == {"season", "week"}
     assert all(not i["required"] for i in doc["on"]["workflow_dispatch"]["inputs"].values())
     env = step(doc, "Run weekly update")["env"]
@@ -162,3 +188,125 @@ def test_the_workflow_marker_lists_use_the_names_main_defines():
     import main
     assert (main.TOURNAMENT_WARNING_MARKER, main.TOURNAMENT_FAILURE_MARKER) == ("TOURNAMENT_WARNING", "TOURNAMENT_FAILURE")
     assert (main.PUBLISH_OK_MARKER, main.PUBLISH_DONE_MARKER, main.OK_MARKER) == ("PUBLISH_OK", "PUBLISH_DONE", "WEEKLY_OK")
+
+
+# -- the fallback gate (weekly-update.yml and d1-backup.yml) --------------------------------------------
+
+FAKE_GH = r"""#!/bin/bash
+# Records its arguments; answers like `gh api ... --jq .total_count` from RUNS (successful
+# workflow_dispatch run creation times), or fails (GH_FAIL), or prints GH_OUT verbatim.
+printf '%s\n' "$*" >> "$GH_LOG"
+if [ -n "$GH_FAIL" ]; then echo "gh: HTTP 502" >&2; exit 1; fi
+if [ -n "$GH_OUT" ]; then echo "$GH_OUT"; exit 0; fi
+created=${2##*created=%3E%3D}; created=${created%%&*}
+n=0
+for t in $RUNS; do if [[ ! "$t" < "$created" ]]; then n=$((n + 1)); fi; done
+echo "$n"
+"""
+
+
+def gate_step(name):
+    return load(name)[1]["jobs"]["gate"]["steps"][0]
+
+
+def run_gate(tmp_path, name, *, now, event="schedule", runs=(), gh_fail=False, gh_out="", weekday=None):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "gh").write_text(FAKE_GH)
+    (bin_dir / "gh").chmod(0o755)
+    out, log = tmp_path / "out", tmp_path / "gh.log"
+    out.write_text(""), log.write_text("")
+    s = gate_step(name)
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(out), "GH_LOG": str(log),
+        "EVENT_NAME": event, "REPO": "owner/repo", "GH_TOKEN": "fake", "NOW_OVERRIDE": now,
+        "WORKFLOW_FILE": s["env"]["WORKFLOW_FILE"], "SLOT_WEEKDAY": weekday or s["env"]["SLOT_WEEKDAY"],
+        "RUNS": " ".join(runs), "GH_FAIL": "1" if gh_fail else "", "GH_OUT": gh_out,
+    }
+    # GitHub runs `run:` scripts with bash -e -o pipefail.
+    proc = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", s["run"]],
+                          env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr  # the gate never fails
+    outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
+    return outputs, log.read_text().splitlines(), proc.stdout
+
+
+def test_both_workflows_share_one_gate_script_and_wiring():
+    runs = {name: gate_step(name)["run"] for name in GATED}
+    assert len(set(runs.values())) == 1
+    for name, (weekday, main) in GATED.items():
+        _, doc = load(name)
+        gate = doc["jobs"]["gate"]
+        assert list(doc["jobs"])[0] == "gate" and list(doc["jobs"])[-1] == "worker-missed"
+        assert gate["permissions"] == {"actions": "read"} and "needs" not in gate
+        assert set(gate["outputs"]) == {"run", "worker_missed", "slot"}
+        env = gate["steps"][0]["env"]
+        assert env["GH_TOKEN"] == "${{ github.token }}" and env["EVENT_NAME"] == "${{ github.event_name }}"
+        assert env["REPO"] == "${{ github.repository }}" and env["WORKFLOW_FILE"] == name and env["SLOT_WEEKDAY"] == weekday
+        assert doc["jobs"][main]["needs"] == "gate" and doc["jobs"][main]["if"] == "needs.gate.outputs.run == 'true'"
+        missed = doc["jobs"]["worker-missed"]
+        assert missed["if"] == "${{ always() && needs.gate.outputs.worker_missed == 'true' }}"
+        assert set(missed["needs"]) == set(doc["jobs"]) - {"worker-missed"}
+        assert "::error::" in missed["steps"][0]["run"] and missed["steps"][0]["run"].rstrip().endswith("exit 1")
+        assert "permissions" not in doc["jobs"][main]  # only the gate gets actions: read
+    assert "?event=workflow_dispatch&status=success&created=%3E%3D${SLOT}&per_page=1\" --jq '.total_count'" in runs["d1-backup.yml"]
+
+
+@pytest.mark.parametrize("name", list(GATED))
+def test_a_manual_dispatch_is_never_gated(tmp_path, name):
+    outputs, gh_calls, _ = run_gate(tmp_path, name, now="2026-12-14T15:23:00Z", event="workflow_dispatch")
+    assert outputs == {"run": "true", "worker_missed": "false"} and gh_calls == []
+
+
+@pytest.mark.parametrize("name, now, slot", [
+    ("weekly-update.yml", "2026-12-14T15:23:00Z", "2026-12-14T11:23:00Z"),   # Monday fallback
+    ("d1-backup.yml", "2026-12-16T19:23:00Z", "2026-12-16T11:23:00Z"),       # Wednesday fallback
+])
+def test_a_successful_worker_run_since_the_slot_skips_the_fallback(tmp_path, name, now, slot):
+    outputs, gh_calls, _ = run_gate(tmp_path, name, now=now, runs=[slot.replace("11:23:00", "11:23:41")])
+    assert outputs == {"slot": slot, "run": "false", "worker_missed": "false"}
+    assert gh_calls == [f"api repos/owner/repo/actions/workflows/{name}/runs?event=workflow_dispatch&status=success"
+                        f"&created=%3E%3D{slot}&per_page=1 --jq .total_count"]
+
+
+@pytest.mark.parametrize("runs", [(), ("2026-12-07T11:24:00Z",), ("2026-12-14T11:22:59Z",)],
+                         ids=["none", "last-week", "before-the-slot"])
+def test_no_worker_run_since_the_slot_runs_and_flags_the_miss(tmp_path, runs):
+    outputs, _, stdout = run_gate(tmp_path, "weekly-update.yml", now="2026-12-14T15:23:00Z", runs=runs)
+    assert outputs == {"slot": "2026-12-14T11:23:00Z", "run": "true", "worker_missed": "true"}
+    assert "::warning::No Worker run found since 2026-12-14T11:23:00Z" in stdout
+
+
+@pytest.mark.parametrize("kwargs", [{"gh_fail": True}, {"gh_out": "null"}, {"gh_out": "HTTP 404"}],
+                         ids=["api-error", "null", "garbage"])
+def test_an_api_error_fails_open(tmp_path, kwargs):
+    outputs, _, stdout = run_gate(tmp_path, "d1-backup.yml", now="2026-12-16T19:23:00Z", **kwargs)
+    assert outputs == {"slot": "2026-12-16T11:23:00Z", "run": "true", "worker_missed": "true"}
+    assert "::warning::" in stdout
+
+
+def _expected_slot(now, weekday):
+    from datetime import datetime, timedelta, timezone
+    t = datetime.fromisoformat(now.replace("Z", "+00:00"))
+    for back in range(8):
+        d = (t - timedelta(days=back)).replace(hour=11, minute=23, second=0, microsecond=0)
+        if d.isoweekday() == weekday and d <= t:
+            return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.parametrize("weekday", range(1, 8))
+@pytest.mark.parametrize("now", [
+    "2026-12-14T11:22:59Z", "2026-12-14T11:23:00Z", "2026-12-14T15:23:00Z",  # a Monday around 11:23
+    "2026-12-15T00:00:00Z", "2026-12-16T19:23:00Z", "2026-12-17T11:23:01Z",
+    "2026-12-18T23:59:59Z", "2026-12-19T06:00:00Z", "2026-12-20T11:22:00Z", "2027-01-01T12:00:00Z",
+])
+def test_the_slot_is_the_most_recent_weekday_at_11_23_utc(tmp_path, weekday, now):
+    outputs, _, _ = run_gate(tmp_path, "weekly-update.yml", now=now, weekday=str(weekday), runs=())
+    assert outputs["slot"] == _expected_slot(now, weekday)
+
+
+def test_slot_examples():
+    assert _expected_slot("2026-12-14T11:22:59Z", 1) == "2026-12-07T11:23:00Z"  # Monday before 11:23: last Monday
+    assert _expected_slot("2026-12-14T11:23:00Z", 1) == "2026-12-14T11:23:00Z"
+    assert _expected_slot("2026-12-16T19:23:00Z", 3) == "2026-12-16T11:23:00Z"
+    assert _expected_slot("2026-12-15T09:00:00Z", 3) == "2026-12-09T11:23:00Z"

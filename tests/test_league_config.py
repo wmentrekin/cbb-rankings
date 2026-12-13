@@ -257,12 +257,16 @@ def named(job, name):
 
 def test_weekly_runs_the_two_leagues_as_separate_jobs_in_sequence():
     text, doc = load_workflow("weekly-update.yml")
-    assert list(doc["jobs"]) == ["weekly", "weekly-women"]
+    # `gate` (skips a fallback cron run the Worker already covered) and `worker-missed` (fails on purpose
+    # when a fallback had to run) frame the two league jobs.
+    assert list(doc["jobs"]) == ["gate", "weekly", "weekly-women", "worker-missed"]
     men, women = doc["jobs"]["weekly"], doc["jobs"]["weekly-women"]
-    # The men's job depends on nothing and has no condition: nothing about the women's can block, delay or cancel it.
-    assert "needs" not in men and "if" not in men
-    # The women's job waits for the men's (one D1 writer at a time) and runs whatever the men's result was.
-    assert women["needs"] == "weekly" and women["if"] == "${{ !cancelled() }}"
+    # The men's job depends only on the gate: nothing about the women's can block, delay or cancel it.
+    assert men["needs"] == "gate" and men["if"] == "needs.gate.outputs.run == 'true'"
+    # The women's job waits for the men's (one D1 writer at a time) and runs whatever the men's result was,
+    # unless the gate skipped the run.
+    assert women["needs"] == ["gate", "weekly"]
+    assert women["if"] == "${{ !cancelled() && needs.gate.outputs.run == 'true' }}"
     assert women["runs-on"] == "ubuntu-latest" and women["timeout-minutes"] == 30
     # One concurrency group, at workflow level only: a job-level group would let one job's queueing replace the other.
     assert doc["concurrency"] == {"group": "weekly-rankings", "cancel-in-progress": False}
@@ -295,7 +299,7 @@ def test_the_womens_weekly_job_runs_the_womens_league_without_the_cbbd_key():
 
 def test_the_deploy_hook_fires_when_either_league_published():
     _, doc = load_workflow("weekly-update.yml")
-    for job in doc["jobs"].values():
+    for job in (doc["jobs"]["weekly"], doc["jobs"]["weekly-women"]):
         detect, hook = named(job, "Detect a publish"), named(job, "Trigger personal-site rebuild")
         assert "grep -q '^WEEKLY_OK ' output.log" in detect["run"]  # matches "WEEKLY_OK season=S week=W league=women" too
         assert hook["if"] == "steps.published.outputs.published == 'true'"

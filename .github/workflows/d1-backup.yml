@@ -1,0 +1,165 @@
+name: D1 Backup
+
+# Exports the Cloudflare D1 database (men's and women's tables) as SQL and stores it privately in R2
+# at backups/cbb-d1/<YYYY-MM-DD>.sql (UTC date), keeping the newest 26 (scripts/backup_d1.py). D1
+# Time Travel (7 days) covers short-range undo; these exports are the long-range copies. Dispatch it
+# by hand too whenever a fresh copy is wanted (before a risky manual change, say).
+#
+# The R2 bucket is SHARED with football (cfb-rankings backs its own D1 up to backups/d1/, and
+# publishes rankings/, schedule/; this repo publishes cbb/, wbb/): the script writes, lists and
+# prunes only keys under backups/cbb-d1/.
+#
+# WHO STARTS IT: a Cloudflare Worker (personal-site/scheduler) dispatches this workflow
+# (workflow_dispatch) on Wednesdays at 11:23 UTC. The cron below is only a LATE FALLBACK (Wednesdays
+# 19:23 UTC): its `gate` job looks for a successful workflow_dispatch run of this workflow created
+# since this Wednesday 11:23 UTC and, when there is one, skips the backup. When there is none (or
+# the GitHub API call fails: fail open), it runs the backup and the final `worker-missed` job fails
+# on purpose so GitHub emails the owner. Manual dispatches are never gated. THE FILE NAME
+# `d1-backup.yml` IS USED BY THE WORKER (and by the gate's own query): renaming it breaks the Worker.
+#
+# A D1 export BLOCKS every other query to the database while it runs, so it must never overlap a
+# pipeline run: this workflow is in the same workflow-level concurrency group as every D1 writer
+# (weekly-rankings, cancel-in-progress false), so it queues behind a running pipeline and a pipeline
+# queues behind it. Only ONE run can wait in the group (a newer waiting run replaces an older one):
+# a manual D1 workflow dispatched while this backup waits cancels it; the Wednesday fallback cron
+# (or a manual dispatch) recovers it. A fallback run that the gate skips still holds the group for a
+# few seconds.
+#
+# The job fails when the script exits non-zero (it prints BACKUP_FAILURE: <reason>); success prints
+# BACKUP_OK key=... size=...
+
+on:
+  schedule:
+    # Fallback only (see the header). Not on the hour: GitHub sheds scheduled runs at :00.
+    - cron: '23 19 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shared with the D1-writing workflows; an in-flight run finishes rather than being cancelled halfway.
+  group: weekly-rankings
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    # Decides whether this run does the real work (see the header). Never fails: any doubt runs it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      worker_missed: ${{ steps.decide.outputs.worker_missed }}
+      slot: ${{ steps.decide.outputs.slot }}
+    steps:
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_FILE: d1-backup.yml
+          SLOT_WEEKDAY: '3'  # date +%u numbering: Wednesday
+        run: |
+          # Tests run this script with a fake `gh` first on PATH and NOW_OVERRIDE (a GNU date string)
+          # in place of the clock.
+          slot_for() {
+            # The most recent weekday $1 (date +%u: 1 = Monday ... 7 = Sunday) at 11:23 UTC at or
+            # before epoch second $2, as 2026-12-14T11:23:00Z. Up to 7 days back: on that weekday
+            # before 11:23 the slot is a week earlier.
+            local back day at
+            for back in 0 1 2 3 4 5 6 7; do
+              day=$(date -u -d "@$(( $2 - back * 86400 ))" +%F)
+              at=$(date -u -d "${day}T11:23:00Z" +%s)
+              if [ "$(date -u -d "$day" +%u)" = "$1" ] && [ "$at" -le "$2" ]; then
+                date -u -d "@$at" +%Y-%m-%dT%H:%M:%SZ
+                return 0
+              fi
+            done
+            return 1
+          }
+          decide() {
+            echo "run=$1" >> "$GITHUB_OUTPUT"
+            echo "worker_missed=$2" >> "$GITHUB_OUTPUT"
+          }
+
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "Event '$EVENT_NAME' is not gated: running."
+            decide true false
+            exit 0
+          fi
+          SLOT=$(slot_for "$SLOT_WEEKDAY" "$(date -u -d "${NOW_OVERRIDE:-now}" +%s)") || SLOT=''
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
+          if [ -z "$SLOT" ]; then
+            echo "::warning::Could not compute the Worker's slot (fail open): this fallback runs, then fails on purpose (worker-missed)."
+            decide true true
+            exit 0
+          fi
+          echo "Fallback run: looking for a successful workflow_dispatch run of $WORKFLOW_FILE created at or after $SLOT."
+          # A Worker run of this week counts only once it succeeded; last week's runs and skipped
+          # schedule runs never count. Any API error fails open (runs).
+          if COUNT=$(gh api "repos/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&status=success&created=%3E%3D${SLOT}&per_page=1" --jq '.total_count') \
+              && [[ "$COUNT" =~ ^[0-9]+$ ]]; then
+            if [ "$COUNT" -gt 0 ]; then
+              echo "The Worker's run since $SLOT succeeded: this fallback skips itself."
+              decide false false
+              exit 0
+            fi
+            echo "::warning::No Worker run found since $SLOT: this fallback runs, then fails on purpose (worker-missed)."
+          else
+            echo "::warning::Could not list the runs of $WORKFLOW_FILE (fail open): this fallback runs, then fails on purpose (worker-missed)."
+          fi
+          decide true true
+
+  backup:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Export D1 to R2
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          set -o pipefail
+          # The script's exit code fails the job; tee keeps the output for the summary.
+          uv run --frozen python scripts/backup_d1.py 2>&1 | tee backup.log
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### D1 backup'
+            echo '```'
+            grep -hE '^(BACKUP_OK|BACKUP_FAILURE)' backup.log 2>/dev/null || echo 'no marker line (see the job log)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  worker-missed:
+    # Fails ON PURPOSE when a fallback run had to do the work (the Worker did not start a successful
+    # run since its slot), so GitHub emails the owner. The real jobs above have already run.
+    needs: [gate, backup]
+    if: ${{ always() && needs.gate.outputs.worker_missed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report the missed Worker run
+        env:
+          SLOT: ${{ needs.gate.outputs.slot }}
+        run: |
+          echo "::error::The Cloudflare Worker (personal-site/scheduler) did not start a successful run of d1-backup.yml since ${SLOT:-its slot}; this fallback run did the work instead. Check the Worker's logs and its GitHub token."
+          exit 1

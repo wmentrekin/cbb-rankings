@@ -28,8 +28,8 @@ WORKFLOWS = sorted(WORKFLOW.parent.glob("*.yml"))
 
 def test_the_workflow_set():
     assert [w.name for w in WORKFLOWS] == [
-        "apply-migrations.yml", "backfill-games.yml", "backfill-ratings.yml", "test-week-run.yml", "tests.yml",
-        "weekly-update.yml",
+        "apply-migrations.yml", "backfill-games.yml", "backfill-ratings.yml", "d1-backup.yml", "test-week-run.yml",
+        "tests.yml", "weekly-update.yml",
     ]
 
 
